@@ -8,7 +8,7 @@ import { createInitialState, reducer } from '../lib/app-state';
 import { makeStore, type StoreResource, type Snapshot } from '../lib/store';
 import { fetchSessionUser, makeApiStore, type AuthUser } from '../lib/api-store';
 import { loadGeoJson, loadDistJson } from './geo-loader';
-import { effectiveRecords, hLevel } from '../lib/map-data';
+import { effectiveRecords } from '../lib/map-data';
 import type { CheckInRecord, EffectMap } from '../lib/types';
 import MapView, { type FocusRequest } from './MapView';
 import ControlPanel from './ControlPanel';
@@ -187,8 +187,6 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
     [state],
   );
 
-  const isDistrict = state.geo ? hLevel(state) : false;
-
   const openDoc = useCallback((kind: DocKind) => {
     setShowLegalMenu(false);
     setDoc(kind);
@@ -199,9 +197,6 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
       <div className="brand">
         <Icon name="logo" className="logo" />
         <b>Tripmap</b>
-        <small>
-          {isDistrict ? '63 tỉnh · Cấp huyện' : `${state.map === '63' ? '63 tỉnh thành' : '34 tỉnh thành'}`}
-        </small>
       </div>
       <nav className="nav-legal" aria-label="Quyền riêng tư và điều khoản">
         <span

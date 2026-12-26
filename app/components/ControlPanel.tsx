@@ -462,7 +462,7 @@ export default function ControlPanel({
             {showProgress && (
               <div className="sec" id="panel-progress">
                 <div className="hero">
-                  <div className="ring">
+                  <div className="progress-ring">
                     <svg viewBox="0 0 120 120" aria-hidden="true">
                       <circle className="bgc" cx={60} cy={60} r={52} />
                       <circle
