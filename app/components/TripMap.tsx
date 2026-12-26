@@ -6,12 +6,14 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createInitialState, reducer } from '../lib/app-state';
 import { makeStore, type StoreResource, type Snapshot } from '../lib/store';
+import { fetchSessionUser, makeApiStore, type AuthUser } from '../lib/api-store';
 import { loadGeoJson, loadDistJson } from './geo-loader';
 import { effectiveRecords, hLevel } from '../lib/map-data';
 import type { CheckInRecord, EffectMap } from '../lib/types';
 import MapView, { type FocusRequest } from './MapView';
 import ControlPanel from './ControlPanel';
 import DocOverlay, { type DocKind } from './DocOverlay';
+import AuthOverlay from './AuthOverlay';
 import { Icon } from './ui/icons';
 
 const THEME_KEY = 'tripmap-theme';
@@ -19,8 +21,12 @@ const THEME_KEY = 'tripmap-theme';
 export default function TripMap({ store: storeProp }: { store?: StoreResource }) {
   // The store must be created once: a `= makeStore()` default would run on every
   // render, changing the boot effect's identity and re-running it forever.
-  const [store] = useState<StoreResource>(() => storeProp ?? makeStore());
-  const [state, dispatch] = useReducer(reducer, null, () => createInitialState(store));
+  const [fallbackStore] = useState<StoreResource>(() => storeProp ?? makeStore());
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecked, setAuthChecked] = useState(Boolean(storeProp));
+  const [showAuth, setShowAuth] = useState(false);
+  const [activeStore, setActiveStore] = useState<StoreResource>(fallbackStore);
+  const [state, dispatch] = useReducer(reducer, null, () => createInitialState(fallbackStore));
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const [focusReq, setFocusReq] = useState<FocusRequest | null>(null);
   const [doc, setDoc] = useState<DocKind | null>(null);
@@ -62,9 +68,43 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
     setFocusReq({ id, nonce: focusSeq.current });
   }, []);
 
-  // Boot: load geometry for the current mode, connect the local store, subscribe to check-ins.
-  // Re-runs on mode switch (63/34); the cleanup unsubscribes before a re-boot.
+  // Check server session once on mount (skipped if a custom store prop was injected, e.g. in tests).
   useEffect(() => {
+    if (storeProp) return;
+    let cancelled = false;
+    void fetchSessionUser().then((user) => {
+      if (cancelled) return;
+      if (user) {
+        setAuthUser(user);
+        setActiveStore(makeApiStore(user));
+      }
+      setAuthChecked(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [storeProp]);
+
+  const handleAuthSuccess = useCallback((user: AuthUser) => {
+    setShowAuth(false);
+    setAuthUser(user);
+    setActiveStore(makeApiStore(user));
+    dispatch({ type: 'SELECT', id: null });
+    onToast(`Xin chào, ${user.name}!`);
+  }, [onToast]);
+
+  const handleLogout = useCallback(async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    setAuthUser(null);
+    setActiveStore(fallbackStore);
+    dispatch({ type: 'SELECT', id: null });
+    onToast('Đã đăng xuất');
+  }, [fallbackStore, onToast]);
+
+  // Boot: load geometry for the current mode, connect the active store (Postgres API when signed in,
+  // localStorage fallback when signed out), and subscribe to check-ins.
+  useEffect(() => {
+    if (!authChecked) return;
     let cancelled = false;
     let unsubscribe: (() => void) | undefined;
 
@@ -76,19 +116,19 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
       if (cancelled || !geo) return;
       dispatch({ type: 'LOAD_GEO', map: state.map, geo });
 
-      const me = await store.user();
+      const me = await activeStore.user();
       if (cancelled) return;
       dispatch({
         type: 'CONNECT_MODE',
         mode: 'live',
         me,
         uid: me.id,
-        db: store.db(),
-        assets: store.assets(),
-        downloads: store.downloads(),
+        db: activeStore.db(),
+        assets: activeStore.assets(),
+        downloads: activeStore.downloads(),
       });
 
-      unsubscribe = store.db().onSnapshot(
+      unsubscribe = activeStore.db().onSnapshot(
         (snap: Snapshot) => {
           if (cancelled) return;
           const checkins: Record<string, CheckInRecord> = {};
@@ -118,7 +158,7 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
       cancelled = true;
       unsubscribe?.();
     };
-  }, [state.map, store]);
+  }, [state.map, activeStore, authChecked]);
 
   // Single source of truth for derivation: both MapView and ControlPanel read this.
   const effective: EffectMap = useMemo(
@@ -162,6 +202,14 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
         >
           <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
         </button>
+        {authUser ? (
+          <div className="me">
+            <span title={authUser.email}>{authUser.name}</span>
+            <button type="button" className="btn sm" onClick={handleLogout}>Đăng xuất</button>
+          </div>
+        ) : (
+          <button type="button" className="btn sm primary" onClick={() => setShowAuth(true)}>Đăng nhập</button>
+        )}
       </div>
     </header>
   );
@@ -193,6 +241,7 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
         </div>
         {footer}
         {doc && <DocOverlay kind={doc} onClose={() => setDoc(null)} />}
+        {showAuth && <AuthOverlay onSuccess={handleAuthSuccess} onClose={() => setShowAuth(false)} />}
       </>
     );
   }
@@ -206,6 +255,7 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
       </div>
       {footer}
       {doc && <DocOverlay kind={doc} onClose={() => setDoc(null)} />}
+      {showAuth && <AuthOverlay onSuccess={handleAuthSuccess} onClose={() => setShowAuth(false)} />}
     </>
   );
 }
