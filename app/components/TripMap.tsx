@@ -1,7 +1,7 @@
 'use client';
 
 // Top-level Tripmap app. Wires the reducer-based state (./app-state) to the local store and boots the map,
-// rendering the full-width header, two-column map + control panel stage, and footer with policy links.
+// rendering the full-width navbar (with privacy/legal links folded in to save space) and two-column stage.
 
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createInitialState, reducer } from '../lib/app-state';
@@ -30,9 +30,30 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
   const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
   const [focusReq, setFocusReq] = useState<FocusRequest | null>(null);
   const [doc, setDoc] = useState<DocKind | null>(null);
+  const [showLegalMenu, setShowLegalMenu] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark' | null>(null);
   const toastSeq = useRef(0);
   const focusSeq = useRef(0);
+  const legalMenuRef = useRef<HTMLDivElement>(null);
+
+  // Close the compact privacy/legal popover on outside click or Escape.
+  useEffect(() => {
+    if (!showLegalMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (legalMenuRef.current && !legalMenuRef.current.contains(e.target as Node)) {
+        setShowLegalMenu(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowLegalMenu(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [showLegalMenu]);
 
   // Sync saved theme preference (or OS color scheme for accurate toggle icon) on mount.
   useEffect(() => {
@@ -168,6 +189,11 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
 
   const isDistrict = state.geo ? hLevel(state) : false;
 
+  const openDoc = useCallback((kind: DocKind) => {
+    setShowLegalMenu(false);
+    setDoc(kind);
+  }, []);
+
   const header = (
     <header className="top">
       <div className="brand">
@@ -177,6 +203,22 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
           {isDistrict ? '63 tỉnh · Cấp huyện' : `${state.map === '63' ? '63 tỉnh thành' : '34 tỉnh thành'}`}
         </small>
       </div>
+      <nav className="nav-legal" aria-label="Quyền riêng tư và điều khoản">
+        <span
+          className="nav-legal-note"
+          title="Tọa độ GPS chỉ đọc trên trình duyệt để kiểm tra và không bao giờ được lưu."
+        >
+          <Icon name="shield" />
+          <span>GPS không lưu tọa độ</span>
+        </span>
+        <span className="nav-legal-sep" aria-hidden="true">·</span>
+        <button type="button" className="nav-legal-link" onClick={() => openDoc('privacy')}>
+          Chính sách quyền riêng tư
+        </button>
+        <button type="button" className="nav-legal-link" onClick={() => openDoc('terms')}>
+          Điều khoản sử dụng
+        </button>
+      </nav>
       <div className="top-actions">
         <button
           type="button"
@@ -192,6 +234,35 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
               {m} tỉnh
             </button>
           ))}
+        </div>
+        <div className="nav-legal-menu" ref={legalMenuRef}>
+          <button
+            type="button"
+            className="btn icon-btn"
+            aria-label="Quyền riêng tư và điều khoản"
+            aria-expanded={showLegalMenu}
+            aria-haspopup="menu"
+            title="Quyền riêng tư & điều khoản"
+            onClick={() => setShowLegalMenu((v) => !v)}
+          >
+            <Icon name="shield" />
+          </button>
+          {showLegalMenu && (
+            <div className="nav-legal-pop" role="menu">
+              <p>
+                <Icon name="shield" />
+                <span>Tọa độ GPS chỉ đọc trên trình duyệt để kiểm tra và không bao giờ được lưu.</span>
+              </p>
+              <div className="nav-legal-pop-links">
+                <button type="button" role="menuitem" onClick={() => openDoc('privacy')}>
+                  Chính sách quyền riêng tư
+                </button>
+                <button type="button" role="menuitem" onClick={() => openDoc('terms')}>
+                  Điều khoản sử dụng
+                </button>
+              </div>
+            </div>
+          )}
         </div>
         <button
           type="button"
@@ -214,16 +285,6 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
     </header>
   );
 
-  const footer = (
-    <footer className="foot">
-      <span>Tọa độ GPS chỉ đọc trên trình duyệt để kiểm tra và không bao giờ được lưu.</span>
-      <span className="row">
-        <button type="button" onClick={() => setDoc('privacy')}>Chính sách quyền riêng tư</button>
-        <button type="button" onClick={() => setDoc('terms')}>Điều khoản sử dụng</button>
-      </span>
-    </footer>
-  );
-
   if (!state.geo) {
     return (
       <>
@@ -239,7 +300,6 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
             <div className="skel" />
           </aside>
         </div>
-        {footer}
         {doc && <DocOverlay kind={doc} onClose={() => setDoc(null)} />}
         {showAuth && <AuthOverlay onSuccess={handleAuthSuccess} onClose={() => setShowAuth(false)} />}
       </>
@@ -253,7 +313,6 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
         <MapView state={state} dispatch={dispatch} effective={effective} toast={toast} focusReq={focusReq} />
         <ControlPanel state={state} dispatch={dispatch} onToast={onToast} onFocusUnit={onFocusUnit} />
       </div>
-      {footer}
       {doc && <DocOverlay kind={doc} onClose={() => setDoc(null)} />}
       {showAuth && <AuthOverlay onSuccess={handleAuthSuccess} onClose={() => setShowAuth(false)} />}
     </>
