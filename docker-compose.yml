@@ -18,6 +18,7 @@ services:
       retries: 10
 
   app:
+    image: ${IMAGE:-tripable-app}
     build:
       context: .
       dockerfile: Dockerfile
