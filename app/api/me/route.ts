@@ -1,8 +1,9 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, connection } from 'next/server';
 import { getSessionUser } from '@/app/lib/server/auth';
 import { dbErrorResponse, jsonError } from '@/app/lib/server/errors';
 
 export async function GET() {
+  await connection();
   try {
     const user = await getSessionUser();
     if (!user) return jsonError(401, 'unauthorized', 'Chưa đăng nhập.');

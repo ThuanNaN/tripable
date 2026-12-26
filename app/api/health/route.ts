@@ -1,7 +1,8 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, connection } from 'next/server';
 import { query } from '@/app/lib/server/db';
 
 export async function GET() {
+  await connection();
   try {
     await query('SELECT 1');
     return NextResponse.json({ ok: true });
