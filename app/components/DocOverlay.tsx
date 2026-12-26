@@ -4,7 +4,7 @@
 // The texts are DRAFTS with {{op}}/{{mail}}/{{days}} placeholders (see spec §6) —
 // they gate consent but must be filled and legally reviewed before shipping.
 
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 
 export type DocKind = 'privacy' | 'terms';
 
@@ -69,12 +69,49 @@ function rich(text: string): React.ReactNode[] {
 
 export default function DocOverlay({ kind, onClose }: { kind: DocKind; onClose: () => void }) {
   const doc = useMemo(() => DOCS[kind], [kind]);
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    closeBtnRef.current?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab' && sheetRef.current) {
+        const focusable = sheetRef.current.querySelectorAll<HTMLElement>(
+          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+        );
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      prev?.focus();
+    };
+  }, [onClose]);
+
   return (
     <div className="overlay" role="dialog" aria-modal="true" aria-label={doc.title} onClick={onClose}>
-      <div className="sheet" onClick={(e) => e.stopPropagation()}>
+      <div className="sheet" ref={sheetRef} onClick={(e) => e.stopPropagation()}>
         <header>
           <h3>{doc.title}</h3>
-          <button type="button" className="btn sm" onClick={onClose}>Đóng</button>
+          <button ref={closeBtnRef} type="button" className="btn sm" onClick={onClose}>Đóng</button>
         </header>
         <div className="body">
           <p className="hint">Bản nháp — cần điền thông tin nhà vận hành và rà soát pháp lý trước khi phát hành.</p>

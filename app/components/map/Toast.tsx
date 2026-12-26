@@ -1,7 +1,7 @@
 'use client';
 
 // A transient message that floats over the map, mirroring the prototype's toast(). The parent remounts it
-// (key={text}) for each new message; this component only schedules the hide timer (async setState).
+// (key={toast.id}) for each new message; this component only schedules the hide timer (async setState).
 
 import React, { useEffect, useState } from 'react';
 
@@ -14,5 +14,5 @@ export default function Toast({ text }: { text: string }) {
   }, []);
 
   if (!text || hidden) return null;
-  return <div className="toast" aria-live="polite">{text}</div>;
+  return <div className="toast" role="status" aria-live="polite">{text}</div>;
 }

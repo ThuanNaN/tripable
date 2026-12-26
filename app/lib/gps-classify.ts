@@ -42,14 +42,14 @@ export function judgeGPS(
 ): { status: CheckInRecord['gps']; text: string } {
   if (it.parent) return { status: 'skip', text: 'Điểm đặc biệt, không kiểm tra GPS.' };
   if (!ex || ex.lat == null || ex.lon == null) {
-    return { status: 'none', text: 'Ảnh không có GPS. Ảnh gửi qua ứng tin nhắn thường bị mất tọa độ.' };
+    return { status: 'none', text: 'Ảnh không có GPS. Ảnh gửi qua ứng dụng tin nhắn thường bị mất tọa độ.' };
   }
   const [x, y] = toXY(ex.lon, ex.lat);
 
   if (it.path) {
     const own = polyFromPath(it.path);
     if (own.length >= 3 && pointInPoly(x, y, own)) {
-      return { status: 'in', text: 'Tạo độ trong ảnh nằm trong ' + it.name + '.' };
+      return { status: 'in', text: 'Tọa độ trong ảnh nằm trong ' + it.name + '.' };
     }
   }
 
@@ -57,11 +57,11 @@ export function judgeGPS(
     for (const p of provinces) {
       const poly = polyFromPath(p.path);
       if (poly.length >= 3 && pointInPoly(x, y, poly)) {
-        if (p.id === it.id) return { status: 'in', text: 'Tạo độ trong ảnh nằm trong ' + it.name + '.' };
-        return { status: 'out', text: `Tạo độ trong ảnh thuộc ${p.name}, không phải ${it.name}.` };
+        if (p.id === it.id) return { status: 'in', text: 'Tọa độ trong ảnh nằm trong ' + it.name + '.' };
+        return { status: 'out', text: `Tọa độ trong ảnh thuộc ${p.name}, không phải ${it.name}.` };
       }
     }
   }
 
-  return { status: 'out', text: 'Tạo độ trong ảnh nằm ngoài ranh giới ' + it.name + '.' };
+  return { status: 'out', text: 'Tọa độ trong ảnh nằm ngoài ranh giới ' + it.name + '.' };
 }

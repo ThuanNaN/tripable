@@ -120,11 +120,11 @@ export function reducer(state: AppState, action: Action): AppState {
     case 'LOAD_DIST':
       return { ...state, dist: action.dist, provName: action.provName };
     case 'SET_LEVEL':
-      // Returning to province view clears the district-level focus; selecting a province keeps it.
+      // Returning to province view clears the district-level focus; entering district view applies the requested focus.
       if (action.level === 'tinh') {
         return { ...state, level: 'tinh', provFocus: null };
       }
-      return { ...state, level: 'huyen', provFocus: state.provFocus ?? action.provFocus };
+      return { ...state, level: 'huyen', provFocus: action.provFocus };
     case 'SELECT':
       // A fresh selection cancels any pending upload and errors (mirrors the prototype's select()).
       if (action.id !== state.selected) {

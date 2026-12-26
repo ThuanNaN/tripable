@@ -1,10 +1,9 @@
 'use client';
 
-// Side-panel orchestrator for Tripmap. Owns the reducer-driven UI (mode switch, tabs, filters) and every async
+// Side-panel orchestrator for Tripmap. Owns the reducer-driven UI (tabs, filters) and every async
 // write flow — pickFile / submit / saveField / removeCheckin / downloadPhoto / wipeAll / exportData — by calling the
 // local store APIs already threaded onto state (db / assets / downloads). Child views are presentational: they take
-// derived rows + callbacks, never read app state directly. This mirrors the prototype's render()/write* block in
-// tripable-raw/web/index.html, split across ../ControlPanel/*View.
+// derived rows + callbacks, never read app state directly.
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch } from 'react';
@@ -12,28 +11,63 @@ import type { AppState, Action, PendingFile } from '../lib/app-state';
 import type { CollectionRef } from '../lib/store';
 import { counts, badges, distByProv, effectiveRecords, writeKeyFor, needConsent, canWrite, checkinPayload, hLevel } from '../lib/map-data';
 import { REG, POLICY_V } from '../lib/constants';
-import type { CheckInRecord, DistUnit, Island, Province } from '../lib/types';
+import type { CheckInRecord, DistUnit, Island, Province, Region } from '../lib/types';
 import { readExifFile, exifToLocal } from '../lib/exif';
 import { judgeGPS } from '../lib/gps-classify';
 import { compressImage } from '../lib/compress-image';
 import { exportMapPng } from '../lib/export-png';
-import Toast from './map/Toast';
 import ListView, { type ListItem } from './ControlPanel/ListView';
 import TimeView, { type TimelineItem } from './ControlPanel/TimeView';
 import DetailView from './DetailView';
 
-export default function ControlPanel({ state, dispatch }: { state: AppState; dispatch: Dispatch<Action> }) {
-  const [toast, setToast] = useState('');
+const TABS: Array<{ id: AppState['tab']; label: string }> = [
+  { id: 'progress', label: 'Tiến độ' },
+  { id: 'list', label: 'Tỉnh thành' },
+  { id: 'time', label: 'Hành trình' },
+];
+
+/** Fold Vietnamese diacritics (including đ/Đ) so search works with or without accents. */
+function stripVi(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd');
+}
+
+export default function ControlPanel({
+  state,
+  dispatch,
+  onToast,
+  onFocusUnit,
+}: {
+  state: AppState;
+  dispatch: Dispatch<Action>;
+  onToast: (msg: string) => void;
+  onFocusUnit: (id: string) => void;
+}) {
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
-  const toastTimer = useRef<number | null>(null);
+  const [exportingPng, setExportingPng] = useState(false);
+  const [timeLimit, setTimeLimit] = useState(60);
+  const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const prevPendingUrl = useRef<string | null>(null);
 
-  // ---- write flows (async) — ported from the prototype's submit()/pickFile()... Photo bytes are compressed on the
-  // client and uploaded via store.assets; only the gps *label* (never coordinates) is written to a check-in. ----
+  // Revoke object URLs created for pending photo previews so long sessions don't leak memory.
+  useEffect(() => {
+    const nextUrl = state.pending?.url ?? null;
+    if (prevPendingUrl.current && prevPendingUrl.current !== nextUrl) {
+      URL.revokeObjectURL(prevPendingUrl.current);
+    }
+    prevPendingUrl.current = nextUrl;
+  }, [state.pending?.url]);
 
-  const toastMsg = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(''), 2600);
+  useEffect(() => {
+    return () => {
+      if (prevPendingUrl.current) {
+        URL.revokeObjectURL(prevPendingUrl.current);
+        prevPendingUrl.current = null;
+      }
+    };
   }, []);
 
   const humanError = useCallback((e: unknown): string => {
@@ -41,7 +75,9 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
     const c = err && err.code;
     if (err && err.message === 'decode') return 'Không đọc được ảnh này. Hãy thử JPG, PNG hoặc WebP.';
     if (c === 'too_large') return 'Ảnh quá lớn. Hãy chọn ảnh nhỏ hơn.';
-    if (c === 'quota_or_state' || c === 'quota_exceeded' || err?.name === 'QuotaExceededError') return 'Kho lưu ảnh của ứng dụng đã đầy.';
+    if (c === 'quota_or_state' || c === 'quota_exceeded' || err?.name === 'QuotaExceededError') {
+      return 'Kho lưu ảnh cục bộ của trình duyệt đã đầy. Hãy tải dữ liệu (JSON) hoặc xóa bớt check-in cũ.';
+    }
     if (c === 'rate_limited' || c === 'resource_exhausted') return 'Thao tác quá nhanh, hãy thử lại sau ít giây.';
     if (c === 'unsupported_type') return 'Định dạng ảnh này chưa được hỗ trợ.';
     if (c === 'invalid_argument') return 'Bạn chưa có quyền ghi dữ liệu. Cần quyền Contributor trở lên.';
@@ -87,6 +123,7 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
         exif.lat != null ? { lat: exif.lat, lon: exif.lon } : null,
         state.geo.provinces,
       );
+      const oldRec = state.checkins[writeKeyFor(unit, state.map)];
       dispatch({
         type: 'PENDING_SET',
         pending: {
@@ -96,8 +133,8 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
           url: URL.createObjectURL(file),
           exif,
           gps,
-          rating: replace ? 0 : 0,
-          note: '',
+          rating: replace && oldRec ? oldRec.rating : 0,
+          note: replace && oldRec ? oldRec.note : '',
           busy: false,
           replace: !!replace,
           agree: false,
@@ -105,7 +142,7 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
         } as PendingFile,
       });
     },
-    [dispatch, findUnit, state.map, state.geo],
+    [dispatch, findUnit, state.checkins, state.map, state.geo],
   );
 
   const submit = useCallback(
@@ -113,9 +150,11 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
       if (!P || P.busy) return;
       const unit = findUnit(P.id);
       if (!unit) return;
-      // writeBlock(): persist only in live mode, outside demo (guest/demo read demoData read-only).
       if (!canWrite(state)) {
-        dispatch({ type: 'SET_ERR', err: state.demo ? 'Đang xem dữ liệu mẫu. Thoát chế độ mẫu để check-in thật.' : 'Chưa kết nối được tài khoản nên chưa lưu được.' });
+        dispatch({
+          type: 'SET_ERR',
+          err: state.demo ? 'Đang xem dữ liệu mẫu. Tắt chế độ mẫu để check-in thật.' : 'Chưa kết nối được tài khoản nên chưa lưu được.',
+        });
         return;
       }
       if (!state.db || !state.assets) {
@@ -134,8 +173,6 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
         if (needConsent(state)) await state.db!.doc('_consent').set({ v: POLICY_V, at: new Date().toISOString() } as unknown as CheckInRecord);
         const blob = await compressImage(P.file);
         up = await state.assets!.upload(blob, { type: 'image/jpeg' });
-        // PRIVACY: only the gps label + assetId are written. lat/lon were read client-side then discarded.
-        // District payloads carry prov/dname so province derivation can fire (see checkinPayload).
         await persist(state.db!, key, checkinPayload(unit, {
           assetId: up.id,
           checkedAt: P.replace && old ? old.checkedAt : new Date().toISOString(),
@@ -148,7 +185,7 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
           try { await state.assets.delete(old.assetId); } catch {}
         }
         dispatch({ type: 'PENDING_CLEAR' });
-        toastMsg(`Đã mở khóa ${unit.name}!`);
+        onToast(P.replace ? `Đã cập nhật ảnh ${unit.name}` : `Đã mở khóa ${unit.name}!`);
       } catch (e) {
         if (up && e && (e as { code?: string }).code === 'too_large') {
           try { await state.assets.delete(up.id); } catch {}
@@ -157,7 +194,7 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
         dispatch({ type: 'SET_ERR', err: humanError(e) });
       }
     },
-    [dispatch, findUnit, persist, toastMsg, humanError, state],
+    [dispatch, findUnit, persist, onToast, humanError, state],
   );
 
   const saveField = useCallback(
@@ -174,7 +211,7 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
 
   const removeCheckin = useCallback(
     async (key: string) => {
-      if (!canWrite(state)) return; // guest/demo are read-only
+      if (!canWrite(state)) return;
       const old = state.checkins[key];
       dispatch({ type: 'CONFIRM_DEL', id: null });
       try {
@@ -182,31 +219,31 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
         if (old && old.assetId && state.assets) {
           try { await state.assets.delete(old.assetId); } catch {}
         }
-        toastMsg('Đã xóa check-in');
+        onToast('Đã xóa check-in');
       } catch (e) {
         dispatch({ type: 'SET_ERR', err: humanError(e as unknown) });
       }
     },
-    [dispatch, state, toastMsg, humanError],
+    [dispatch, state, onToast, humanError],
   );
 
   const downloadPhoto = useCallback(
     async (ck: CheckInRecord, unitId: string) => {
       if (!ck.assetId) return;
       try {
-        // assets.open() returns a data URL for the stored photo bytes — never coordinates. Save that Blob.
         const url = await state.assets!.open(ck.assetId);
         const res = await fetch(url);
         await state.downloads.save({ filename: `tripmap-${unitId}.jpg`, data: await res.blob() });
+        onToast('Đang tải ảnh về máy');
       } catch (e) {
-        if (!(e as { code?: string }) || (e as { code?: string }).code !== 'declined') toastMsg('Chưa tải được ảnh');
+        if (!(e as { code?: string }) || (e as { code?: string }).code !== 'declined') onToast('Chưa tải được ảnh');
       }
     },
-    [state, toastMsg],
+    [state, onToast],
   );
 
   const wipeAll = useCallback(async () => {
-    if (!canWrite(state)) return; // guest/demo are read-only
+    if (!canWrite(state)) return;
     dispatch({ type: 'CONFIRM_WIPE', value: false });
     try {
       for (const [k, ck] of Object.entries(state.checkins)) {
@@ -216,29 +253,33 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
         }
       }
       await state.db!.doc('_consent').delete();
-      toastMsg('Đã xóa toàn bộ dữ liệu');
+      onToast('Đã xóa toàn bộ dữ liệu');
     } catch (e) {
       dispatch({ type: 'SET_ERR', err: humanError(e as unknown) });
     }
-  }, [dispatch, state, toastMsg, humanError]);
+  }, [dispatch, state, onToast, humanError]);
 
   const exportData = useCallback(async () => {
     if (!canWrite(state)) return;
     const out = { app: 'Tripmap', exportedAt: new Date().toISOString(), consent: state.consent, checkins: state.checkins };
     try {
       await state.downloads.save({ filename: 'tripmap-du-lieu-cua-toi.json', data: JSON.stringify(out, null, 2) });
+      onToast('Đã tải dữ liệu JSON');
     } catch (e) {
-      if (!(e as { code?: string }) || (e as { code?: string }).code !== 'declined') toastMsg('Chưa tải được dữ liệu');
+      if (!(e as { code?: string }) || (e as { code?: string }).code !== 'declined') onToast('Chưa tải được dữ liệu');
     }
-  }, [state, toastMsg]);
+  }, [state, onToast]);
 
   // ---- derived lists for the presentational child views ----
 
   const effective = useMemo(() => effectiveRecords(state), [state]);
   const c = useMemo(() => counts(state), [state]);
   const badgeList = useMemo(() => badges(state), [state]);
+  const h = hLevel(state);
+
   const exportPng = useCallback(async () => {
-    if (!state.geo) return;
+    if (!state.geo || exportingPng) return;
+    setExportingPng(true);
     try {
       const blob = await exportMapPng({
         map: state.map,
@@ -251,24 +292,25 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
         effective,
       });
       await state.downloads.save({ filename: 'tripmap-ban-do.png', data: blob });
-      toastMsg('Đã xuất bản đồ PNG');
-    } catch (e) {
-      toastMsg('Chưa xuất được bản đồ');
+      onToast('Đã xuất bản đồ PNG');
+    } catch {
+      onToast('Chưa xuất được bản đồ');
+    } finally {
+      setExportingPng(false);
     }
-  }, [state, c, toastMsg]);
+  }, [state, c, effective, exportingPng, onToast]);
 
-
-  // Cities tab rows: provinces (or districts at district level) + islands, filtered by
-  // the search box / region chips / status / province select in the list toolbar.
   const cityRows = useMemo<ListItem[]>(() => {
     const base: Array<Province | DistUnit | Island> = hLevel(state)
       ? [...state.dist!.units, ...state.geo.islands]
       : [...state.geo.provinces, ...state.geo.islands];
     const f = state.filter;
-    const q = f.q.trim().toLowerCase();
+    const q = stripVi(f.q.trim());
     return base
       .filter((it) => {
-        if (q && !it.name.toLowerCase().includes(q)) return false;
+        if (q && !stripVi(it.name).includes(q) && !('pname' in it && it.pname ? stripVi(it.pname).includes(q) : false)) {
+          return false;
+        }
         if (f.region !== 'all' && ('region' in it ? (it as Province).region !== f.region : true)) return false;
         if (f.status === 'done' && !effective[it.id]) return false;
         if (f.status === 'todo' && effective[it.id]) return false;
@@ -284,12 +326,17 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
       }));
   }, [state, effective]);
 
-  // Timeline rows (assetId kept internal so TimeView can resolve it into assetUrl below).
-  const timeRows = useMemo<Array<TimelineItem & { assetId: string | null }>>(() => {
+  const sortedProvKeys = useMemo(() => {
+    if (!h || !state.dist) return [];
+    return Object.keys(distByProv(state)).sort((a, b) =>
+      (state.provName[a] ?? a).localeCompare(state.provName[b] ?? b, 'vi'),
+    );
+  }, [h, state]);
+
+  const allTimeRows = useMemo<Array<TimelineItem & { assetId: string | null }>>(() => {
     return Object.keys(effective)
       .map((id) => ({ id, ck: effective[id] }))
       .sort((a, b) => (b.ck.takenAt || b.ck.checkedAt).localeCompare(a.ck.takenAt || a.ck.checkedAt))
-      .slice(0, 60)
       .map(({ id, ck }) => ({
         id,
         name: findUnit(id)?.name || id,
@@ -301,7 +348,8 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
       }));
   }, [effective, findUnit]);
 
-  // Resolve each distinct asset id to a data URL once; TimeView renders the resolved url when present.
+  const timeRows = useMemo(() => allTimeRows.slice(0, timeLimit), [allTimeRows, timeLimit]);
+
   useEffect(() => {
     let cancelled = false;
     const ids = Array.from(new Set(timeRows.map((r) => r.assetId).filter((x): x is string => !!x)));
@@ -319,216 +367,306 @@ export default function ControlPanel({ state, dispatch }: { state: AppState; dis
 
   const timeRowsWithUrl: TimelineItem[] = timeRows.map((r) => ({ ...r, assetUrl: r.assetId ? assetUrls[r.assetId] : undefined }));
 
-  // ---- presentational sub-views ----
+  const onTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    let next = idx;
+    if (e.key === 'ArrowRight') next = (idx + 1) % TABS.length;
+    else if (e.key === 'ArrowLeft') next = (idx - 1 + TABS.length) % TABS.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = TABS.length - 1;
+    else return;
+    e.preventDefault();
+    const targetTab = TABS[next].id;
+    dispatch({ type: 'SET_TAB', tab: targetTab });
+    tabRefs.current[targetTab]?.focus();
+  };
 
-  if (state.selected) {
-    const unit = findUnit(state.selected);
-    if (!unit) return null;
-    return (
-      <DetailView
-        state={state}
-        unit={unit}
-        effective={effective[state.selected]}
-        pending={state.pending}
-        confirmDel={state.confirmDel === state.selected}
-        assets={state.assets}
-        needConsent={needConsent(state)}
-        onPickFile={pickFile}
-        onSubmit={submit}
-        onCancelPending={() => dispatch({ type: 'PENDING_CLEAR' })}
-        onSaveField={saveField}
-        onRequestDelete={(key) => dispatch({ type: 'CONFIRM_DEL', id: key })}
-        onCancelDelete={() => dispatch({ type: 'CONFIRM_DEL', id: null })}
-        onRemoveCheckin={removeCheckin}
-        onDownloadPhoto={downloadPhoto}
-        onShowDistricts={(provinceId) => dispatch({ type: 'SET_LEVEL', level: 'huyen', provFocus: provinceId })}
-        onShowProvince={() => dispatch({ type: 'SET_LEVEL', level: 'tinh', provFocus: null })}
-        onClearErr={() => dispatch({ type: 'SET_ERR', err: '' })}
-        onClose={() => dispatch({ type: 'SELECT', id: null })}
-      />
-    );
-  }
+  const selectAndFocus = (id: string) => {
+    dispatch({ type: 'SELECT', id });
+    onFocusUnit(id);
+  };
 
+  const jumpToRegion = (r: Region) => {
+    dispatch({ type: 'REGION_FOCUS', region: state.regionFocus === r ? null : r });
+    dispatch({ type: 'FILTER', key: 'region', value: r });
+    dispatch({ type: 'SET_TAB', tab: 'list' });
+  };
+
+  const selectedUnit = state.selected ? findUnit(state.selected) : null;
   const showProgress = state.tab === 'progress';
   const showList = state.tab === 'list';
   const showTime = state.tab === 'time';
   const real = canWrite(state);
-  const h = hLevel(state);
+  const pct = c.N ? Math.round((c.n / c.N) * 100) : 0;
 
   return (
-    <div className="side">
-      {/* Header: brand + mode switch */}
-      <header className="top">
-        <div className="brand">
-          <b>Tripmap</b>
-          <small>{h ? 'Cấp huyện' : `${state.map === '63' ? '63 tỉnh' : '34 tỉnh'}`}</small>
+    <aside className="side" id="side-panel" aria-label="Bảng điều khiển Tripmap">
+      {selectedUnit ? (
+        <div id="view">
+          <DetailView
+            state={state}
+            unit={selectedUnit}
+            effective={effective[selectedUnit.id]}
+            pending={state.pending}
+            confirmDel={state.confirmDel === selectedUnit.id}
+            assets={state.assets}
+            needConsent={needConsent(state)}
+            onPickFile={pickFile}
+            onSubmit={submit}
+            onCancelPending={() => dispatch({ type: 'PENDING_CLEAR' })}
+            onSaveField={saveField}
+            onRequestDelete={(key) => dispatch({ type: 'CONFIRM_DEL', id: key })}
+            onCancelDelete={() => dispatch({ type: 'CONFIRM_DEL', id: null })}
+            onRemoveCheckin={removeCheckin}
+            onDownloadPhoto={downloadPhoto}
+            onShowDistricts={(provinceId) => {
+              dispatch({ type: 'SET_LEVEL', level: 'huyen', provFocus: provinceId });
+              onFocusUnit(provinceId);
+            }}
+            onShowProvince={(provinceId) => {
+              dispatch({ type: 'SET_LEVEL', level: 'tinh', provFocus: null });
+              dispatch({ type: 'SELECT', id: provinceId });
+              onFocusUnit(provinceId);
+            }}
+            onClearErr={() => dispatch({ type: 'SET_ERR', err: '' })}
+            onClose={() => dispatch({ type: 'SELECT', id: null })}
+          />
         </div>
-        <div className="top-actions">
-          <button type="button" className="btn sm" aria-pressed={state.demo} onClick={() => dispatch({ type: 'TOGGLE_DEMO', demo: !state.demo })}>
-            {state.demo ? 'Đang xem mẫu' : 'Dữ liệu mẫu'}
-          </button>
-          <div className="seg" role="group" aria-label="Chế độ bản đồ">
-            {(['63', '34'] as const).map((m) => (
-              <button key={m} type="button" aria-pressed={state.map === m} onClick={() => dispatch({ type: 'SET_MAP', map: m })}>{m} tỉnh</button>
+      ) : (
+        <>
+          {/* Tabs */}
+          <nav className="tabs" role="tablist" aria-label="Mục hiển thị">
+            {TABS.map((t, idx) => (
+              <button
+                key={t.id}
+                ref={(el) => { tabRefs.current[t.id] = el; }}
+                id={`tab-${t.id}`}
+                role="tab"
+                type="button"
+                aria-selected={state.tab === t.id}
+                aria-controls={`panel-${t.id}`}
+                tabIndex={state.tab === t.id ? 0 : -1}
+                onKeyDown={(e) => onTabKeyDown(e, idx)}
+                onClick={() => dispatch({ type: 'SET_TAB', tab: t.id })}
+              >
+                {t.label}
+              </button>
             ))}
-          </div>
-        </div>
-      </header>
+          </nav>
 
-      {/* Tabs */}
-      <nav className="tabs" role="tablist">
-        {['progress', 'list', 'time'].map((t) => (
-          <button key={t} type="button" aria-selected={state.tab === t} onClick={() => dispatch({ type: 'SET_TAB', tab: t as AppState['tab'] })}>
-            {t === 'progress' ? 'Tiến độ' : t === 'list' ? 'Tỉnh thành' : 'Hành trình'}
-          </button>
-        ))}
-      </nav>
-
-      <div id="view">
-        {/* Progress */}
-        {showProgress && (
-          <div className="sec">
-            <div className="hero">
-              <div className="ring">
-                <svg viewBox="0 0 120 120" aria-hidden="true">
-                  <circle className="bgc" cx={60} cy={60} r={52} />
-                  <circle className="fgc" cx={60} cy={60} r={52} strokeDasharray={`${(2 * Math.PI * 52 * (c.n / c.N)).toFixed(1)} ${(2 * Math.PI * 52).toFixed(1)}`} />
-                </svg>
-                <div className="num">
-                  <b>{c.n}/{c.N}</b>
-                  <span>{Math.round((c.n / c.N) * 100)}%</span>
-                </div>
-              </div>
-              <div className="hero-t">
-                <b>{c.n === c.N ? `Bạn đã đi đủ ${c.N} ${h ? 'quận huyện' : 'tỉnh thành'}` : c.n === 0 ? 'Chưa mở khóa' : `Đã mở khóa ${c.n}`}</b>
-                <span>{c.n === 0 ? (h ? 'Chọn một huyện trên bản đồ và tải ảnh check-in lên.' : 'Chọn một tỉnh trên bản đồ và tải ảnh check-in lên.') : `${Math.round((c.n / c.N) * 100)}% Việt Nam đã đi qua.`}</span>
-              </div>
-            </div>
-
-            <h2>Theo vùng</h2>
-            <div className="bars">
-              {(Object.keys(REG) as Array<keyof typeof REG>).map((r) => {
-                const p = c.per[r];
-                return (
-                  <div key={r} className="bar" style={{ '--c': `var(${REG[r].c})` } as React.CSSProperties}>
-                    <span>{REG[r].n}</span>
-                    <span>
-                      {p.done}/{p.total}
-                    </span>
-                    <div className="track">
-                      <i style={{ width: `${(p.total ? (p.done / p.total) * 100 : 0)}%` }} />
+          <div
+            id="view"
+            role="tabpanel"
+            aria-labelledby={`tab-${state.tab}`}
+          >
+            {/* Progress */}
+            {showProgress && (
+              <div className="sec" id="panel-progress">
+                <div className="hero">
+                  <div className="ring">
+                    <svg viewBox="0 0 120 120" aria-hidden="true">
+                      <circle className="bgc" cx={60} cy={60} r={52} />
+                      <circle
+                        className="fgc"
+                        cx={60}
+                        cy={60}
+                        r={52}
+                        strokeDasharray={`${(2 * Math.PI * 52 * (c.N ? c.n / c.N : 0)).toFixed(1)} ${(2 * Math.PI * 52).toFixed(1)}`}
+                      />
+                    </svg>
+                    <div className="num">
+                      <b>{c.n}/{c.N}</b>
+                      <span>{pct}%</span>
                     </div>
                   </div>
-                );
-              })}
-            </div>
-
-            {h && (() => {
-              const bp = distByProv(state);
-              const cand = Object.entries(bp)
-                .filter(([, x]) => x.done < x.total)
-                .sort(
-                  (a, b) =>
-                    // More-done-first, then higher completion ratio, then larger total.
-                    Number(b[1].done > 0) - Number(a[1].done > 0) ||
-                    b[1].done / Math.max(b[1].total, 1) - a[1].done / Math.max(a[1].total, 1) ||
-                    b[1].total - a[1].total,
-                );
-              if (!cand.length) return null;
-              const [key, x] = cand[0];
-              return (
-                <div className="goal">
-                  <span className="hint">Mục tiêu gần nhất: còn {x.left.length} huyện nữa ({x.done}/{x.total}).</span>
-                  <div className="row">
-                    <button type="button" className="btn sm" onClick={() => dispatch({ type: 'SET_LEVEL', level: 'huyen', provFocus: key })}>Xem tỉnh này trên bản đồ</button>
+                  <div className="hero-t">
+                    <b>
+                      {c.n === c.N && c.N > 0
+                        ? `Bạn đã đi đủ ${c.N} ${h ? 'quận huyện' : 'tỉnh thành'}`
+                        : c.n === 0
+                          ? 'Chưa mở khóa'
+                          : `Đã mở khóa ${c.n}`}
+                    </b>
+                    <span>
+                      {c.n === 0
+                        ? (h ? 'Chọn một huyện trên bản đồ và tải ảnh check-in lên.' : 'Chọn một tỉnh trên bản đồ và tải ảnh check-in lên.')
+                        : `${pct}% Việt Nam đã đi qua.`}
+                    </span>
                   </div>
                 </div>
-              );
-            })()}
 
-            <h2>Huy hiệu</h2>
-            <div className="badges">
-              {badgeList.map((b) => (
-                <div key={b.name} className={`badge${b.got ? ' got' : ''}`} title={b.hint}>
-                  <span>{b.mark}</span>
-                  <span>{b.name}</span>
+                <h2>Theo vùng</h2>
+                <div className="bars">
+                  {(Object.keys(REG) as Array<keyof typeof REG>).map((r) => {
+                    const p = c.per[r];
+                    return (
+                      <button
+                        key={r}
+                        type="button"
+                        className="btn-bar bar"
+                        style={{ '--c': `var(${REG[r].c})` } as React.CSSProperties}
+                        onClick={() => jumpToRegion(r)}
+                      >
+                        <span>{REG[r].n}</span>
+                        <span>{p.done}/{p.total}</span>
+                        <div className="track">
+                          <i style={{ width: `${(p.total ? (p.done / p.total) * 100 : 0)}%` }} />
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
-              ))}
-            </div>
 
-            {/* Data zone: export / wipe / privacy */}
-            <div className="zone">
-              <span className="hint">Ảnh và ghi chú chỉ mình bạn xem được. Bạn có thể tải về hoặc xóa bất cứ lúc nào.</span>
-              {state.confirmWipe && (
-                <div className="alert" role="alert">
-                  Xóa toàn bộ check-in và ảnh? Không thể khôi phục.
-                  <div className="row" style={{ marginTop: 8 }}>
-                    <button type="button" className="btn sm danger" onClick={wipeAll}>Xóa thật</button>
-                    <button type="button" className="btn sm" onClick={() => dispatch({ type: 'CONFIRM_WIPE', value: false })}>Hủy</button>
-                  </div>
-                </div>
-              )}
-              <div className="row">
-                <button type="button" className="btn sm" onClick={exportPng}>Xuất bản đồ (PNG)</button>
-                <button type="button" className="btn sm" disabled={!real} onClick={exportData}>Tải dữ liệu (JSON)</button>
-                <button type="button" className="btn sm danger" disabled={!real} onClick={() => dispatch({ type: 'CONFIRM_WIPE', value: true })}>Xóa toàn bộ dữ liệu</button>
-              </div>
-            </div>
-          </div>
-        )}
+                {h && (() => {
+                  const bp = distByProv(state);
+                  const cand = Object.entries(bp)
+                    .filter(([, x]) => x.done < x.total)
+                    .sort(
+                      (a, b) =>
+                        Number(b[1].done > 0) - Number(a[1].done > 0) ||
+                        b[1].done / Math.max(b[1].total, 1) - a[1].done / Math.max(a[1].total, 1) ||
+                        b[1].total - a[1].total,
+                    );
+                  if (!cand.length) return null;
+                  const [key, x] = cand[0];
+                  const pname = state.provName[key] ?? key;
+                  return (
+                    <div className="goal">
+                      <b>Mục tiêu gần nhất: {pname}</b>
+                      <span className="hint">Còn {x.left.length} huyện nữa ({x.done}/{x.total}).</span>
+                      <div className="row">
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => {
+                            dispatch({ type: 'SET_LEVEL', level: 'huyen', provFocus: key });
+                            onFocusUnit(key);
+                          }}
+                        >
+                          Xem {pname} trên bản đồ
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
 
-        {/* Cities */}
-        {showList && (
-          <div className="sec">
-            <div className="toolbar">
-              <input
-                className="search"
-                type="search"
-                placeholder="Tìm tỉnh, huyện…"
-                aria-label="Tìm kiếm"
-                value={state.filter.q}
-                onChange={(e) => dispatch({ type: 'FILTER', key: 'q', value: e.target.value })}
-              />
-              <div className="chips" role="group" aria-label="Lọc theo vùng">
-                <button type="button" className="chip" aria-pressed={state.filter.region === 'all'} onClick={() => dispatch({ type: 'FILTER', key: 'region', value: 'all' })}>
-                  Tất cả
-                </button>
-                {(Object.keys(REG) as Array<keyof typeof REG>).map((r) => (
-                  <button key={r} type="button" className="chip" aria-pressed={state.filter.region === r} style={{ '--c': `var(${REG[r].c})` } as React.CSSProperties} onClick={() => dispatch({ type: 'FILTER', key: 'region', value: r })}>
-                    {REG[r].s}
-                  </button>
-                ))}
-              </div>
-              <select className="search" aria-label="Trạng thái" value={state.filter.status} onChange={(e) => dispatch({ type: 'FILTER', key: 'status', value: e.target.value })}>
-                <option value="all">Tất cả trạng thái</option>
-                <option value="done">Đã đi</option>
-                <option value="todo">Chưa đi</option>
-              </select>
-              {h && state.dist && (
-                <select className="search" aria-label="Tỉnh" value={state.filter.prov} onChange={(e) => dispatch({ type: 'FILTER', key: 'prov', value: e.target.value })}>
-                  <option value="all">Tất cả các tỉnh</option>
-                  {Object.keys(distByProv(state)).map((p) => (
-                    <option key={p} value={p}>{state.provName[p] ?? p}</option>
+                <h2>Huy hiệu</h2>
+                <div className="badges">
+                  {badgeList.map((b) => (
+                    <div
+                      key={b.name}
+                      className={`badge${b.got ? ' got' : ''}`}
+                      style={b.got && b.color ? ({ '--bc': b.color } as React.CSSProperties) : undefined}
+                      title={b.hint}
+                    >
+                      <svg viewBox="0 0 64 64" aria-hidden="true">
+                        <circle className="o" cx="32" cy="32" r="28" />
+                        <circle className="d" cx="32" cy="32" r="22" />
+                        <text x="32" y="36" fontSize={b.mark.length > 5 ? 9 : 11}>{b.mark}</text>
+                      </svg>
+                      <span>{b.name}</span>
+                      <small>{b.got ? 'Đã đạt' : b.hint}</small>
+                    </div>
                   ))}
-                </select>
-              )}
-            </div>
-            <ListView rows={cityRows} onSelect={(id) => dispatch({ type: 'SELECT', id })} />
+                </div>
+
+                {/* Data zone: export / wipe / privacy */}
+                <div className="zone">
+                  <span className="hint">Ảnh và ghi chú chỉ lưu trên thiết bị của bạn. Bạn có thể tải về hoặc xóa bất cứ lúc nào.</span>
+                  {state.confirmWipe && (
+                    <div className="alert" role="alert">
+                      <span>Xóa toàn bộ check-in và ảnh? Không thể khôi phục.</span>
+                      <div className="row">
+                        <button type="button" className="btn sm danger" onClick={wipeAll}>Xóa thật</button>
+                        <button type="button" className="btn sm" onClick={() => dispatch({ type: 'CONFIRM_WIPE', value: false })}>Hủy</button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="row">
+                    <button type="button" className="btn sm" disabled={exportingPng} onClick={exportPng}>
+                      {exportingPng ? 'Đang xuất PNG…' : 'Xuất bản đồ (PNG)'}
+                    </button>
+                    <button type="button" className="btn sm" disabled={!real} onClick={exportData}>Tải dữ liệu (JSON)</button>
+                    <button type="button" className="btn sm danger" disabled={!real} onClick={() => dispatch({ type: 'CONFIRM_WIPE', value: true })}>Xóa toàn bộ dữ liệu</button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Cities */}
+            {showList && (
+              <div className="sec" id="panel-list">
+                <div className="toolbar">
+                  <input
+                    className="search"
+                    type="search"
+                    placeholder="Tìm tỉnh, huyện… (có hoặc không dấu)"
+                    aria-label="Tìm kiếm"
+                    value={state.filter.q}
+                    onChange={(e) => dispatch({ type: 'FILTER', key: 'q', value: e.target.value })}
+                  />
+                  <div className="chips" role="group" aria-label="Lọc theo vùng">
+                    <button
+                      type="button"
+                      className="chip"
+                      aria-pressed={state.filter.region === 'all'}
+                      onClick={() => dispatch({ type: 'FILTER', key: 'region', value: 'all' })}
+                    >
+                      Tất cả
+                    </button>
+                    {(Object.keys(REG) as Array<keyof typeof REG>).map((r) => (
+                      <button
+                        key={r}
+                        type="button"
+                        className="chip"
+                        aria-pressed={state.filter.region === r}
+                        style={{ '--c': `var(${REG[r].c})` } as React.CSSProperties}
+                        onClick={() => dispatch({ type: 'FILTER', key: 'region', value: r })}
+                      >
+                        <i aria-hidden="true" />
+                        {REG[r].s}
+                      </button>
+                    ))}
+                  </div>
+                  <select className="search" aria-label="Trạng thái" value={state.filter.status} onChange={(e) => dispatch({ type: 'FILTER', key: 'status', value: e.target.value })}>
+                    <option value="all">Tất cả trạng thái</option>
+                    <option value="done">Đã đi</option>
+                    <option value="todo">Chưa đi</option>
+                  </select>
+                  {h && state.dist && (
+                    <select className="search" aria-label="Tỉnh" value={state.filter.prov} onChange={(e) => dispatch({ type: 'FILTER', key: 'prov', value: e.target.value })}>
+                      <option value="all">Tất cả các tỉnh</option>
+                      {sortedProvKeys.map((p) => (
+                        <option key={p} value={p}>{state.provName[p] ?? p}</option>
+                      ))}
+                    </select>
+                  )}
+                  <p className="list-meta" aria-live="polite">{cityRows.length} kết quả</p>
+                </div>
+                <ListView rows={cityRows} onSelect={selectAndFocus} />
+              </div>
+            )}
+
+            {/* Timeline */}
+            {showTime && (
+              <div id="panel-time">
+                <TimeView
+                  rows={timeRowsWithUrl}
+                  totalCount={allTimeRows.length}
+                  onShowMore={() => setTimeLimit((n) => n + 60)}
+                  onSelect={selectAndFocus}
+                />
+              </div>
+            )}
           </div>
-        )}
 
-        {/* Timeline */}
-        {showTime && <TimeView rows={timeRowsWithUrl} onSelect={(id) => dispatch({ type: 'SELECT', id })} />}
-      </div>
-
-      {state.err && (
-        <div className="alert" role="alert">
-          {state.err}
-          <button type="button" style={{ marginLeft: 8 }} onClick={() => dispatch({ type: 'SET_ERR', err: '' })}>×</button>
-        </div>
+          {state.err && (
+            <div className="alert alert-row side-err" role="alert">
+              <span>{state.err}</span>
+              <button type="button" className="err-close" aria-label="Đóng thông báo lỗi" onClick={() => dispatch({ type: 'SET_ERR', err: '' })}>&times;</button>
+            </div>
+          )}
+        </>
       )}
-
-      <Toast key={toast} text={toast} />
-    </div>
+    </aside>
   );
 }

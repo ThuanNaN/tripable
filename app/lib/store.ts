@@ -87,7 +87,11 @@ function downloadsApi(): DownloadsApi {
       a.download = filename;
       document.body.appendChild(a);
       a.click();
-      if (url) URL.revokeObjectURL(url);
+      // Keep the anchor and object URL alive briefly so Safari/mobile browsers finish starting the download.
+      setTimeout(() => {
+        a.remove();
+        if (url) URL.revokeObjectURL(url);
+      }, 1000);
       return Promise.resolve();
     },
   };

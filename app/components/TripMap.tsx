@@ -1,22 +1,66 @@
 'use client';
 
 // Top-level Tripmap app. Wires the reducer-based state (./app-state) to the local store and boots the map,
-// mirroring the prototype's boot()/connect() while rendering declaratively via child components.
+// rendering the full-width header, two-column map + control panel stage, and footer with policy links.
 
-import React, { useEffect, useMemo, useReducer, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { createInitialState, reducer } from '../lib/app-state';
 import { makeStore, type StoreResource, type Snapshot } from '../lib/store';
 import { loadGeoJson, loadDistJson } from './geo-loader';
-import { effectiveRecords } from '../lib/map-data';
+import { effectiveRecords, hLevel } from '../lib/map-data';
 import type { CheckInRecord, EffectMap } from '../lib/types';
-import MapView from './MapView';
+import MapView, { type FocusRequest } from './MapView';
 import ControlPanel from './ControlPanel';
+import DocOverlay, { type DocKind } from './DocOverlay';
+import { Icon } from './ui/icons';
+
+const THEME_KEY = 'tripmap-theme';
 
 export default function TripMap({ store: storeProp }: { store?: StoreResource }) {
   // The store must be created once: a `= makeStore()` default would run on every
   // render, changing the boot effect's identity and re-running it forever.
   const [store] = useState<StoreResource>(() => storeProp ?? makeStore());
   const [state, dispatch] = useReducer(reducer, null, () => createInitialState(store));
+  const [toast, setToast] = useState<{ id: number; text: string } | null>(null);
+  const [focusReq, setFocusReq] = useState<FocusRequest | null>(null);
+  const [doc, setDoc] = useState<DocKind | null>(null);
+  const [theme, setTheme] = useState<'light' | 'dark' | null>(null);
+  const toastSeq = useRef(0);
+  const focusSeq = useRef(0);
+
+  // Sync saved theme preference (or OS color scheme for accurate toggle icon) on mount.
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'light' || saved === 'dark') {
+        document.documentElement.dataset.theme = saved;
+        const raf = requestAnimationFrame(() => setTheme(saved));
+        return () => cancelAnimationFrame(raf);
+      }
+      const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+      const raf = requestAnimationFrame(() => setTheme(prefersDark ? 'dark' : 'light'));
+      return () => cancelAnimationFrame(raf);
+    } catch {}
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    const prefersDark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    const current = theme ?? (prefersDark ? 'dark' : 'light');
+    const next = current === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem(THEME_KEY, next); } catch {}
+  }, [theme]);
+
+  const onToast = useCallback((text: string) => {
+    toastSeq.current += 1;
+    setToast({ id: toastSeq.current, text });
+  }, []);
+
+  const onFocusUnit = useCallback((id: string) => {
+    focusSeq.current += 1;
+    setFocusReq({ id, nonce: focusSeq.current });
+  }, []);
 
   // Boot: load geometry for the current mode, connect the local store, subscribe to check-ins.
   // Re-runs on mode switch (63/34); the cleanup unsubscribes before a re-boot.
@@ -34,8 +78,6 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
 
       const me = await store.user();
       if (cancelled) return;
-      // Local backend has no auth: run in live mode so uploads persist to localStorage.
-      // Guest/demo is the demo flag only; demoData is read-only while it is on.
       dispatch({
         type: 'CONNECT_MODE',
         mode: 'live',
@@ -46,8 +88,6 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
         downloads: store.downloads(),
       });
 
-      // Subscribe to stored check-ins (onSnapshot) on the root collection. The local mock is single-account,
-      // so all check-in keys + _consent live directly under it. Coordinates are never persisted by the store.
       unsubscribe = store.db().onSnapshot(
         (snap: Snapshot) => {
           if (cancelled) return;
@@ -86,18 +126,86 @@ export default function TripMap({ store: storeProp }: { store?: StoreResource })
     [state],
   );
 
+  const isDistrict = state.geo ? hLevel(state) : false;
+
+  const header = (
+    <header className="top">
+      <div className="brand">
+        <Icon name="logo" className="logo" />
+        <b>Tripmap</b>
+        <small>
+          {isDistrict ? '63 tỉnh · Cấp huyện' : `${state.map === '63' ? '63 tỉnh thành' : '34 tỉnh thành'}`}
+        </small>
+      </div>
+      <div className="top-actions">
+        <button
+          type="button"
+          className="btn sm"
+          aria-pressed={state.demo}
+          onClick={() => dispatch({ type: 'TOGGLE_DEMO', demo: !state.demo })}
+        >
+          {state.demo ? 'Đang xem mẫu' : 'Dữ liệu mẫu'}
+        </button>
+        <div className="seg" role="group" aria-label="Chế độ bản đồ">
+          {(['63', '34'] as const).map((m) => (
+            <button key={m} type="button" aria-pressed={state.map === m} onClick={() => dispatch({ type: 'SET_MAP', map: m })}>
+              {m} tỉnh
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="btn icon-btn"
+          aria-label={theme === 'dark' ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối'}
+          title={theme === 'dark' ? 'Giao diện sáng' : 'Giao diện tối'}
+          onClick={toggleTheme}
+        >
+          <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
+        </button>
+      </div>
+    </header>
+  );
+
+  const footer = (
+    <footer className="foot">
+      <span>Tọa độ GPS chỉ đọc trên trình duyệt để kiểm tra và không bao giờ được lưu.</span>
+      <span className="row">
+        <button type="button" onClick={() => setDoc('privacy')}>Chính sách quyền riêng tư</button>
+        <button type="button" onClick={() => setDoc('terms')}>Điều khoản sử dụng</button>
+      </span>
+    </footer>
+  );
+
   if (!state.geo) {
     return (
-      <div className="mapwrap">
-        <p className="empty" role="status">Đang tải bản đồ…</p>
-      </div>
+      <>
+        {header}
+        <div className="stage">
+          <div className="mapwrap mapwrap-loading">
+            <p className="empty" role="status">Đang tải bản đồ…</p>
+          </div>
+          <aside className="side side-loading" aria-hidden="true">
+            <div className="skel lg" />
+            <div className="skel" />
+            <div className="skel sm" />
+            <div className="skel" />
+          </aside>
+        </div>
+        {footer}
+        {doc && <DocOverlay kind={doc} onClose={() => setDoc(null)} />}
+      </>
     );
   }
 
   return (
-    <div className="stage">
-      <MapView state={state} dispatch={dispatch} effective={effective} />
-      <ControlPanel state={state} dispatch={dispatch} />
-    </div>
+    <>
+      {header}
+      <div className="stage">
+        <MapView state={state} dispatch={dispatch} effective={effective} toast={toast} focusReq={focusReq} />
+        <ControlPanel state={state} dispatch={dispatch} onToast={onToast} onFocusUnit={onFocusUnit} />
+      </div>
+      {footer}
+      {doc && <DocOverlay kind={doc} onClose={() => setDoc(null)} />}
+    </>
   );
 }

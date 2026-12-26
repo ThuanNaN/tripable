@@ -5,13 +5,14 @@
 // Ported geometry and class semantics verbatim: .prov/.done/.sel/.dim, .reg-<region> (sets --rc),
 // .islframe/.islpath dashed island frames, .mk done-markers, .pout province outlines at district level.
 
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Dispatch } from 'react';
 import type { AppState, Action } from '../lib/app-state';
-import type { DistUnit, EffectMap, EffectiveRecord, GeoData, Island, Province } from '../lib/types';
+import type { BBox, DistUnit, EffectMap, EffectiveRecord, GeoData, Island, Province } from '../lib/types';
 import { hLevel } from '../lib/map-data';
 import MapControls from './map/MapControls';
 import Legend from './map/Legend';
+import Toast from './map/Toast';
 
 interface ViewBox {
   x: number;
@@ -20,13 +21,30 @@ interface ViewBox {
   h: number;
 }
 
+export interface FocusRequest {
+  id: string;
+  nonce: number;
+}
+
 const defaultViewBox = (geo: GeoData): ViewBox => ({ x: geo.viewBox[0], y: geo.viewBox[1], w: geo.viewBox[2], h: geo.viewBox[3] });
 
 function clamp(v: number, a: number, b: number): number {
   return Math.min(b, Math.max(a, v));
 }
 
-export default function MapView({ state, dispatch, effective }: { state: AppState; dispatch: Dispatch<Action>; effective: EffectMap }) {
+export default function MapView({
+  state,
+  dispatch,
+  effective,
+  toast,
+  focusReq,
+}: {
+  state: AppState;
+  dispatch: Dispatch<Action>;
+  effective: EffectMap;
+  toast?: { id: number; text: string } | null;
+  focusReq?: FocusRequest | null;
+}) {
   const svgRef = useRef<SVGSVGElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
@@ -34,6 +52,7 @@ export default function MapView({ state, dispatch, effective }: { state: AppStat
   const suppressClickRef = useRef(false); // set on pointerup after a moved drag; consumed by the next click
   const pinchRef = useRef<{ dist: number; centerSvg: { x: number; y: number } } | null>(null);
   const [tip, setTip] = useState<{ x: number; y: number; name: string; sub?: string } | null>(null);
+  const [pulseId, setPulseId] = useState<string | null>(null);
 
   // Derived-state viewBox reset: re-key the stored viewBox on geometry identity instead of
   // calling setState from an effect (avoids cascading renders on mode switch).
@@ -78,6 +97,62 @@ export default function MapView({ state, dispatch, effective }: { state: AppStat
     },
     [base, clampVb, setViewBox],
   );
+
+  const fit = useCallback(() => setViewBox(defaultViewBox(state.geo)), [setViewBox, state.geo]);
+
+  const zoomToBbox = useCallback(
+    (bbox: BBox, padFactor = 1.6) => {
+      const [minX, minY, maxX, maxY] = bbox;
+      const bw = Math.max(maxX - minX, 24);
+      const bh = Math.max(maxY - minY, 24);
+      const aspect = base.w / base.h;
+      let nw = bw * padFactor;
+      let nh = bh * padFactor;
+      if (nw / nh > aspect) nh = nw / aspect;
+      else nw = nh * aspect;
+      nw = clamp(nw, base.w / 14, base.w);
+      nh = nw / aspect;
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      setViewBox(clampVb({ x: cx - nw / 2, y: cy - nh / 2, w: nw, h: nh }));
+    },
+    [base, clampVb, setViewBox],
+  );
+
+  // Pan & pulse when a unit is selected from outside the map (e.g. list / timeline / "Xem tỉnh X").
+  useEffect(() => {
+    if (!focusReq) return;
+    const raf = requestAnimationFrame(() => {
+      const target =
+        units.find((u) => u.id === focusReq.id) ||
+        islands.find((i) => i.id === focusReq.id) ||
+        state.dist?.provs[focusReq.id];
+      if (target && 'bbox' in target) {
+        const [minX, minY, maxX, maxY] = target.bbox;
+        const cx = (minX + maxX) / 2;
+        const cy = (minY + maxY) / 2;
+        setViewBox((prev) => {
+          const inside = cx >= prev.x && cx <= prev.x + prev.w && cy >= prev.y && cy <= prev.y + prev.h;
+          if (inside) return prev;
+          return clampVb({ ...prev, x: cx - prev.w / 2, y: cy - prev.h / 2 });
+        });
+      }
+      setPulseId(focusReq.id);
+    });
+    const t = window.setTimeout(() => setPulseId(null), 950);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(t);
+    };
+  }, [focusReq, units, islands, state.dist, clampVb, setViewBox]);
+
+  // Zoom smoothly to the focused province when entering district mode for a province.
+  const focusedProvBbox = isDistrict && state.provFocus ? state.dist?.provs[state.provFocus]?.bbox : undefined;
+  useEffect(() => {
+    if (!focusedProvBbox) return;
+    const raf = requestAnimationFrame(() => zoomToBbox(focusedProvBbox, 1.55));
+    return () => cancelAnimationFrame(raf);
+  }, [focusedProvBbox, zoomToBbox]);
 
   const toSvg = useCallback((clientX: number, clientY: number) => {
     const svg = svgRef.current;
@@ -149,6 +224,7 @@ export default function MapView({ state, dispatch, effective }: { state: AppStat
       if (dragRef.current?.moved) suppressClickRef.current = true;
       dragRef.current = null;
     }
+    if (e.pointerType === 'touch') setTip(null);
   }, []);
 
   const select = useCallback(
@@ -164,11 +240,18 @@ export default function MapView({ state, dispatch, effective }: { state: AppStat
 
   const showTip = useCallback(
     (e: React.PointerEvent, unit: Province | DistUnit | Island) => {
+      if (e.pointerType === 'touch') return;
       const rect = wrapRef.current?.getBoundingClientRect();
       if (!rect) return;
+      const rawX = e.clientX - rect.left;
+      const rawY = e.clientY - rect.top;
+      const estW = Math.max(120, unit.name.length * 7.5 + 24);
+      const estH = effective[unit.id] ? 46 : 32;
+      const x = rawX + 12 + estW > rect.width - 8 ? Math.max(8, rawX - estW - 12) : rawX + 12;
+      const y = rawY + 12 + estH > rect.height - 8 ? Math.max(8, rawY - estH - 12) : rawY + 12;
       setTip({
-        x: e.clientX - rect.left + 12,
-        y: e.clientY - rect.top + 12,
+        x,
+        y,
         name: unit.name,
         sub: effective[unit.id] ? 'Đã mở khóa' : undefined,
       });
@@ -176,17 +259,68 @@ export default function MapView({ state, dispatch, effective }: { state: AppStat
     [effective],
   );
 
-  const fit = useCallback(() => setViewBox(defaultViewBox(state.geo)), [setViewBox, state.geo]);
+  const onMapKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLElement>) => {
+      if (e.key === 'Escape' && state.selected) {
+        dispatch({ type: 'SELECT', id: null });
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        zoomAt(1.4, viewBox.x + viewBox.w / 2, viewBox.y + viewBox.h / 2);
+      } else if (e.key === '-') {
+        e.preventDefault();
+        zoomAt(1 / 1.4, viewBox.x + viewBox.w / 2, viewBox.y + viewBox.h / 2);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        fit();
+      }
+    },
+    [dispatch, fit, state.selected, viewBox, zoomAt],
+  );
+
+  const focusedProvName = isDistrict && state.provFocus ? (state.provName[state.provFocus] ?? state.provFocus) : null;
 
   return (
-    <section className="mapcol">
+    <section className="mapcol" onKeyDown={onMapKeyDown}>
       <div className="mapwrap" ref={wrapRef}>
+        <a href="#side-panel" className="skip-map">Bỏ qua bản đồ</a>
         {state.map === '63' && (
           <div className="maptools">
             <div className="seg" role="group" aria-label="Cấp bản đồ">
-              <button type="button" aria-pressed={!isDistrict} onClick={() => dispatch({ type: 'SET_LEVEL', level: 'tinh', provFocus: null })}>Tỉnh</button>
-              <button type="button" aria-pressed={isDistrict} disabled={!state.dist} onClick={() => dispatch({ type: 'SET_LEVEL', level: 'huyen', provFocus: state.provFocus })}>Huyện</button>
+              <button
+                type="button"
+                aria-pressed={!isDistrict}
+                onClick={() => {
+                  dispatch({ type: 'SET_LEVEL', level: 'tinh', provFocus: null });
+                  fit();
+                }}
+              >
+                Tỉnh
+              </button>
+              <button
+                type="button"
+                aria-pressed={isDistrict}
+                disabled={!state.dist}
+                onClick={() => dispatch({ type: 'SET_LEVEL', level: 'huyen', provFocus: state.provFocus })}
+              >
+                Huyện
+              </button>
             </div>
+            {focusedProvName && (
+              <span id="provChip" className="chip">
+                {focusedProvName}
+                <button
+                  type="button"
+                  className="prov-chip-clear"
+                  aria-label="Hiện tất cả các tỉnh"
+                  onClick={() => {
+                    dispatch({ type: 'SET_LEVEL', level: 'huyen', provFocus: null });
+                    fit();
+                  }}
+                >
+                  ×
+                </button>
+              </span>
+            )}
           </div>
         )}
         <svg
@@ -197,7 +331,6 @@ export default function MapView({ state, dispatch, effective }: { state: AppStat
           aria-label="Bản đồ Việt Nam"
           preserveAspectRatio="xMidYMid meet"
           className="map-svg"
-          tabIndex={0}
           onWheel={wheelHandler}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -210,6 +343,8 @@ export default function MapView({ state, dispatch, effective }: { state: AppStat
             units={units}
             islands={islands}
             selected={state.selected}
+            pulseId={pulseId}
+            isDistrict={isDistrict}
             regionFocus={state.regionFocus}
             provFocus={isDistrict ? state.provFocus : null}
             onSelect={select}
@@ -228,28 +363,38 @@ export default function MapView({ state, dispatch, effective }: { state: AppStat
             {tip.sub && <small>{tip.sub}</small>}
           </div>
         )}
+        {toast?.text && <Toast key={toast.id} text={toast.text} />}
       </div>
     </section>
   );
 }
 
-function unitClasses(unit: Province | DistUnit, eff: EffectiveRecord | undefined, selected: string | null, dimmed: boolean): string {
+function unitClasses(
+  unit: Province | DistUnit,
+  eff: EffectiveRecord | undefined,
+  selected: string | null,
+  pulseId: string | null,
+  dimmed: boolean,
+): string {
   const cls = ['prov'];
   if ('region' in unit && unit.region) cls.push(`reg-${unit.region}`);
   if ('isDist' in unit && unit.isDist) cls.push('dist');
   if (eff) cls.push('done');
   if (selected === unit.id) cls.push('sel');
+  if (pulseId === unit.id) cls.push('pulse');
   if (dimmed) cls.push('dim');
   return cls.join(' ');
 }
 
 function MapViewPaths({
-  effective, units, islands, selected, regionFocus, provFocus, onSelect, onTip, onTipHide,
+  effective, units, islands, selected, pulseId, isDistrict, regionFocus, provFocus, onSelect, onTip, onTipHide,
 }: {
   effective: EffectMap;
   units: Array<Province | DistUnit>;
   islands: Island[];
   selected: string | null;
+  pulseId: string | null;
+  isDistrict: boolean;
   regionFocus: AppState['regionFocus'];
   provFocus: string | null;
   onSelect: (id: string) => void;
@@ -263,22 +408,25 @@ function MapViewPaths({
         const dimmed =
           (regionFocus != null && ('region' in u ? u.region !== regionFocus : true)) ||
           (provFocus != null && ('p' in u ? u.p !== provFocus : false));
+        // Keep district mode keyboard-navigable: only expose focused province's districts in Tab order.
+        const tabIdx = isDistrict && (!provFocus || ('p' in u && u.p !== provFocus)) ? -1 : 0;
         return (
           <g key={u.id}>
             <path
               d={u.path}
-              className={unitClasses(u, eff, selected, dimmed)}
+              className={unitClasses(u, eff, selected, pulseId, dimmed)}
               data-id={u.id}
-              tabIndex={0}
+              tabIndex={tabIdx}
               role="button"
-              aria-label={u.name}
+              aria-pressed={selected === u.id}
+              aria-label={`${u.name}${eff ? ' — Đã mở khóa' : ''}`}
               onClick={() => onSelect(u.id)}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(u.id); } }}
               onPointerEnter={(e) => onTip(e, u)}
               onPointerMove={(e) => onTip(e, u)}
               onPointerLeave={onTipHide}
             />
-            {eff && (
+            {eff && !isDistrict && (
               <g className="mk" aria-hidden="true" transform={`translate(${u.cx} ${u.cy - 6})`}>
                 <circle r={6.5} />
                 <path d="M-3,0.2 L-1,2.4 L3.2,-2.2" />
@@ -290,6 +438,7 @@ function MapViewPaths({
       {islands.map((i) => {
         const eff = effective[i.id];
         const [minX, minY, maxX, maxY] = i.bbox;
+        const label = i.name.replace(/^Quần đảo\s+/i, '');
         return (
           <g
             key={i.id}
@@ -297,7 +446,8 @@ function MapViewPaths({
             data-id={i.id}
             tabIndex={0}
             role="button"
-            aria-label={i.name}
+            aria-pressed={selected === i.id}
+            aria-label={`${i.name}${eff ? ' — Đã mở khóa' : ''}`}
             onClick={() => onSelect(i.id)}
             onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelect(i.id); } }}
             onPointerEnter={(e) => onTip(e, i)}
@@ -306,6 +456,16 @@ function MapViewPaths({
           >
             <rect x={minX - 5} y={minY - 5} width={maxX - minX + 10} height={maxY - minY + 10} rx={4} className="islframe" />
             <path d={i.path} className="islpath" />
+            <text
+              x={(minX + maxX) / 2}
+              y={minY + 14}
+              fontSize={13}
+              textAnchor="middle"
+              className="isltxt"
+              aria-hidden="true"
+            >
+              {label}
+            </text>
           </g>
         );
       })}

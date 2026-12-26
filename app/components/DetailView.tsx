@@ -6,7 +6,7 @@
 // Only the gps *label* is ever written — coordinates are read client-side then discarded, so this component
 // never sees them.
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type { AppState, PendingFile } from '../lib/app-state';
 import type { CheckInRecord, EffectiveRecord } from '../lib/types';
 import type { DistUnit, Island, Province } from '../lib/types';
@@ -33,7 +33,7 @@ export interface DetailViewProps {
   onPickFile: (unitId: string, file: File, replace: boolean) => void;
   onSubmit: (p: PendingFile) => void;
   onCancelPending: () => void;
-  onSaveField: (key: string, patch: Partial<CheckInRecord>) => void;
+  onSaveField: (key: string, patch: Partial<CheckInRecord>) => Promise<void> | void;
   onRequestDelete: (key: string) => void; // arm the delete confirmation
   onCancelDelete: () => void;
   onRemoveCheckin: (key: string) => void;
@@ -54,6 +54,8 @@ export default function DetailView({
   const mergedParts = state.map === '34' && !isIsland && !isDist ? (unit as Province).parts : undefined;
   const partNames = !isIsland && !isDist ? (unit as Province).partNames : undefined;
   const mergedNames = isDist ? (unit as DistUnit).names : undefined;
+  const region = !isIsland && !isDist ? (unit as Province).region : undefined;
+  const regionMeta = region ? REG[region] : undefined;
 
   return (
     <div className="detail">
@@ -64,12 +66,13 @@ export default function DetailView({
       <div className="dh">
         <h3>{unit.name}</h3>
         <div className="tags">
-          {!isIsland && !isDist && (unit as Province).region && (
-            <span className="tag" style={{ '--c': `var(${REG[(unit as Province).region].c})` } as React.CSSProperties}>
-              {(unit as Province).region}
+          {regionMeta && (
+            <span className="tag" style={{ '--c': `var(${regionMeta.c})` } as React.CSSProperties}>
+              <i aria-hidden="true" />
+              {regionMeta.s}
             </span>
           )}
-          {!isIsland && !isDist && (unit as Province).city && <span className="tag">Thành phố trực thuộc trung ương</span>}
+          {!isIsland && !isDist && (unit as Province).city ? <span className="tag">Thành phố trực thuộc trung ương</span> : null}
           {isDist && <span className="tag">{(unit as DistUnit).type}</span>}
           {isDist && (unit as DistUnit).pname && <span className="tag">{(unit as DistUnit).pname}</span>}
           {isIsland && <span className="tag">Điểm đặc biệt</span>}
@@ -87,10 +90,22 @@ export default function DetailView({
       {mergedNames && mergedNames.length > 1 && (
         <p className="hint">Bản đồ chưa tách riêng {mergedNames.join(' và ')}. Check-in tại đây tính cho cả hai.</p>
       )}
+      {effective?._viaDist && (
+        <p className="hint">
+          Mở khóa từ check-in cấp huyện{effective.dname ? `: ${effective.dname}` : ''}. Mọi chỉnh sửa hoặc xóa sẽ áp dụng cho check-in đó.
+        </p>
+      )}
+      {effective?._from && (
+        <p className="hint">
+          Ghi nhận từ tỉnh cũ: {effective._from}. Mọi chỉnh sửa hoặc xóa sẽ áp dụng cho check-in đó.
+        </p>
+      )}
 
       {isDist && (unit as DistUnit).p && (
         <div className="row">
-          <button type="button" className="btn sm" onClick={() => onShowProvince((unit as DistUnit).p!)}>Xem tỉnh {(unit as DistUnit).pname ?? (unit as DistUnit).p}</button>
+          <button type="button" className="btn sm" onClick={() => onShowProvince((unit as DistUnit).p!)}>
+            Xem tỉnh {(unit as DistUnit).pname ?? (unit as DistUnit).p}
+          </button>
         </div>
       )}
       {!isDist && !isIsland && state.map === '63' && (
@@ -100,20 +115,29 @@ export default function DetailView({
       )}
 
       {state.err && (
-        <div className="alert" role="alert">
-          {state.err}
-          <button type="button" style={{ marginLeft: 8 }} onClick={onClearErr}>&times;</button>
+        <div className="alert alert-row" role="alert">
+          <span>{state.err}</span>
+          <button type="button" className="err-close" aria-label="Đóng thông báo lỗi" onClick={onClearErr}>&times;</button>
         </div>
       )}
 
       {pending && pending.id === unit.id ? (
-        <PendingForm unit={unit} P={pending} needConsent={needConsent} onSubmit={onSubmit} onCancel={onCancelPending} />
+        <PendingForm
+          key={`${pending.id}-${pending.stamp}`}
+          unit={unit}
+          P={pending}
+          needConsent={needConsent}
+          onSubmit={onSubmit}
+          onCancel={onCancelPending}
+        />
       ) : effective ? (
         <CheckedView
+          key={`${unit.id}-${effective._key}`}
           unit={unit}
           ck={effective}
           confirmDel={confirmDel}
           assets={assets}
+          onPickFile={onPickFile}
           onSaveField={onSaveField}
           onRequestDelete={onRequestDelete}
           onCancelDelete={onCancelDelete}
@@ -122,17 +146,36 @@ export default function DetailView({
           liveMode={state.mode === 'live' && !state.demo}
         />
       ) : (
-        <DropView unit={unit} mergedParts={mergedParts} onPickFile={onPickFile} guestOrDemo={state.mode !== 'live' || state.demo} />
+        <DropView
+          unit={unit}
+          mergedParts={mergedParts}
+          onPickFile={onPickFile}
+          guestOrDemo={state.mode !== 'live' || state.demo}
+          isDemo={state.demo}
+        />
       )}
     </div>
   );
 }
 
-function PendingForm({ unit, P, needConsent, onSubmit, onCancel }: { unit: Province | DistUnit | Island; P: PendingFile; needConsent: boolean; onSubmit: (p: PendingFile) => void; onCancel: () => void }) {
+function PendingForm({
+  unit,
+  P,
+  needConsent,
+  onSubmit,
+  onCancel,
+}: {
+  unit: Province | DistUnit | Island;
+  P: PendingFile;
+  needConsent: boolean;
+  onSubmit: (p: PendingFile) => void;
+  onCancel: () => void;
+}) {
   const [rating, setRating] = useState(P.rating);
   const [note, setNote] = useState(P.note);
   const [agree, setAgree] = useState(P.agree);
   const [doc, setDoc] = useState<DocKind | null>(null);
+  const agreeId = useId();
 
   return (
     <div className="detail">
@@ -153,30 +196,38 @@ function PendingForm({ unit, P, needConsent, onSubmit, onCancel }: { unit: Provi
       <h2>Đánh giá</h2>
       <Stars value={rating} onSet={setRating} />
 
+      <h2>Ghi chú</h2>
       <textarea
         className="note"
+        aria-label="Ghi chú chuyến đi"
         value={note}
         onChange={(e) => setNote(e.target.value)}
         placeholder="Ghi chú ngắn về chuyến đi (không bắt buộc)"
       />
 
       {needConsent && (
-        <label className="agree">
-          <input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />
+        <div className="agree">
+          <input id={agreeId} type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />
           <span>
-            Tôi đã đọc{' '}
-            <button type="button" onClick={() => setDoc('privacy')}>Chính sách quyền riêng tư</button>{' '}
-            và{' '}
-            <button type="button" onClick={() => setDoc('terms')}>Điều khoản sử dụng</button>, và xác nhận tôi có quyền tải ảnh này lên.
+            <label htmlFor={agreeId}>Tôi đã đọc </label>
+            <button type="button" onClick={() => setDoc('privacy')}>Chính sách quyền riêng tư</button>
+            <label htmlFor={agreeId}> và </label>
+            <button type="button" onClick={() => setDoc('terms')}>Điều khoản sử dụng</button>
+            <label htmlFor={agreeId}>, và xác nhận tôi có quyền tải ảnh này lên.</label>
           </span>
-        </label>
+        </div>
       )}
 
       <div className="row">
-        <button type="button" className="btn primary" disabled={P.busy || (needConsent && !agree)} onClick={() => onSubmit({ ...P, rating, note, agree })}>
+        <button
+          type="button"
+          className="btn primary"
+          disabled={P.busy || (needConsent && !agree)}
+          onClick={() => onSubmit({ ...P, rating, note, agree })}
+        >
           <Icon name="check" /> {P.busy ? 'Đang lưu…' : P.replace ? 'Lưu ảnh mới' : `Mở khóa ${unit.name}`}
         </button>
-        <button type="button" className="btn" onClick={onCancel}>Huỷ</button>
+        <button type="button" className="btn" disabled={P.busy} onClick={onCancel}>Hủy</button>
       </div>
 
       {doc && <DocOverlay kind={doc} onClose={() => setDoc(null)} />}
@@ -184,8 +235,37 @@ function PendingForm({ unit, P, needConsent, onSubmit, onCancel }: { unit: Provi
   );
 }
 
-function CheckedView({ unit, ck, confirmDel, assets, onSaveField, onRequestDelete, onCancelDelete, onRemoveCheckin, onDownloadPhoto, liveMode }: { unit: Province | DistUnit | Island; ck: EffectiveRecord; confirmDel: boolean; assets: AssetsApi | null; onSaveField: (key: string, patch: Partial<CheckInRecord>) => void; onRequestDelete: (key: string) => void; onCancelDelete: () => void; onRemoveCheckin: (key: string) => void; onDownloadPhoto: (ck: CheckInRecord, unitId: string) => void; liveMode: boolean }) {
+function CheckedView({
+  unit,
+  ck,
+  confirmDel,
+  assets,
+  onPickFile,
+  onSaveField,
+  onRequestDelete,
+  onCancelDelete,
+  onRemoveCheckin,
+  onDownloadPhoto,
+  liveMode,
+}: {
+  unit: Province | DistUnit | Island;
+  ck: EffectiveRecord;
+  confirmDel: boolean;
+  assets: AssetsApi | null;
+  onPickFile: (unitId: string, file: File, replace: boolean) => void;
+  onSaveField: (key: string, patch: Partial<CheckInRecord>) => Promise<void> | void;
+  onRequestDelete: (key: string) => void;
+  onCancelDelete: () => void;
+  onRemoveCheckin: (key: string) => void;
+  onDownloadPhoto: (ck: CheckInRecord, unitId: string) => void;
+  liveMode: boolean;
+}) {
   const [note, setNote] = useState(ck.note ?? '');
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const saveTimer = useRef<number | null>(null);
+  const pendingNote = useRef<string | null>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+
   // Keyed by asset id so switching check-ins resets the load state without a
   // synchronous setState in the effect.
   const [photo, setPhoto] = useState<{ id: string; url: string | null; failed: boolean } | null>(null);
@@ -193,9 +273,35 @@ function CheckedView({ unit, ck, confirmDel, assets, onSaveField, onRequestDelet
   useEffect(() => {
     if (!ck.assetId || !assets) return;
     let cancelled = false;
-    assets.open(ck.assetId).then((url) => { if (!cancelled) setPhoto({ id: ck.assetId!, url, failed: false }); }).catch(() => { if (!cancelled) setPhoto({ id: ck.assetId!, url: null, failed: true }); });
+    assets
+      .open(ck.assetId)
+      .then((url) => { if (!cancelled) setPhoto({ id: ck.assetId!, url, failed: false }); })
+      .catch(() => { if (!cancelled) setPhoto({ id: ck.assetId!, url: null, failed: true }); });
     return () => { cancelled = true; };
   }, [ck.assetId, assets]);
+
+  const flushNote = () => {
+    if (saveTimer.current) {
+      window.clearTimeout(saveTimer.current);
+      saveTimer.current = null;
+    }
+    if (pendingNote.current !== null) {
+      const val = pendingNote.current;
+      pendingNote.current = null;
+      void onSaveField(ck._key, { note: val });
+      setSaveState('saved');
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (saveTimer.current) window.clearTimeout(saveTimer.current);
+      if (pendingNote.current !== null) {
+        void onSaveField(ck._key, { note: pendingNote.current });
+        pendingNote.current = null;
+      }
+    };
+  }, [ck._key, onSaveField]);
 
   const current = photo && photo.id === ck.assetId ? photo : null;
 
@@ -223,27 +329,63 @@ function CheckedView({ unit, ck, confirmDel, assets, onSaveField, onRequestDelet
 
       <h2>Đánh giá</h2>
       {liveMode ? (
-        <Stars value={ck.rating ?? 0} onSet={(v) => onSaveField(ck._key, { rating: v })} />
+        <Stars value={ck.rating ?? 0} onSet={(v) => void onSaveField(ck._key, { rating: v })} />
       ) : (
         <p className="hint">{ck.rating ? `${ck.rating}/5 sao` : 'Chưa đánh giá'}</p>
       )}
 
-      {liveMode && ck.note !== undefined && (
+      <div className="note-head">
+        <h2>Ghi chú</h2>
+        {liveMode && saveState === 'saving' && <span className="hint">Đang lưu…</span>}
+        {liveMode && saveState === 'saved' && <span className="note-status">Đã lưu</span>}
+      </div>
+      {liveMode ? (
         <textarea
           className="note"
+          aria-label="Ghi chú chuyến đi"
+          placeholder="Thêm ghi chú về chuyến đi…"
           value={note}
           onChange={(e) => {
-            setNote(e.target.value);
-            onSaveField(ck._key, { note: e.target.value });
+            const val = e.target.value;
+            setNote(val);
+            pendingNote.current = val;
+            setSaveState('saving');
+            if (saveTimer.current) window.clearTimeout(saveTimer.current);
+            saveTimer.current = window.setTimeout(() => {
+              pendingNote.current = null;
+              saveTimer.current = null;
+              void onSaveField(ck._key, { note: val });
+              setSaveState('saved');
+            }, 400);
           }}
+          onBlur={flushNote}
         />
+      ) : (
+        <p className="note-ro hint">{ck.note || 'Chưa có ghi chú.'}</p>
       )}
 
-      {liveMode && ck.assetId && (
+      {liveMode && (
         <div className="row">
-          <button type="button" className="btn sm" onClick={() => onDownloadPhoto(ck, unit.id)}>
-            <Icon name="download" /> Tải ảnh
+          <input
+            ref={replaceInputRef}
+            type="file"
+            accept="image/*"
+            className="sr"
+            tabIndex={-1}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) onPickFile(unit.id, f, true);
+            }}
+          />
+          <button type="button" className="btn sm" onClick={() => replaceInputRef.current?.click()}>
+            <Icon name="refresh" /> Đổi ảnh
           </button>
+          {ck.assetId && (
+            <button type="button" className="btn sm" onClick={() => onDownloadPhoto(ck, unit.id)}>
+              <Icon name="download" /> Tải ảnh
+            </button>
+          )}
         </div>
       )}
 
@@ -256,8 +398,8 @@ function CheckedView({ unit, ck, confirmDel, assets, onSaveField, onRequestDelet
       )}
       {liveMode && confirmDel && (
         <div className="alert" role="alert">
-          Xóa check-in tại {unit.name}? Ảnh sẽ bị xóa và không thể khôi phục.
-          <div className="row" style={{ marginTop: 8 }}>
+          <span>Xóa check-in tại {unit.name}? Ảnh sẽ bị xóa và không thể khôi phục.</span>
+          <div className="row">
             <button type="button" className="btn sm danger" onClick={() => onRemoveCheckin(ck._key)}>Xóa thật</button>
             <button type="button" className="btn sm" onClick={onCancelDelete}>Hủy</button>
           </div>
@@ -267,14 +409,77 @@ function CheckedView({ unit, ck, confirmDel, assets, onSaveField, onRequestDelet
   );
 }
 
-function DropView({ unit, mergedParts, onPickFile, guestOrDemo }: { unit: Province | DistUnit | Island; mergedParts?: string[]; onPickFile: (unitId: string, file: File, replace: boolean) => void; guestOrDemo: boolean }) {
+function DropView({
+  unit,
+  mergedParts,
+  onPickFile,
+  guestOrDemo,
+  isDemo,
+}: {
+  unit: Province | DistUnit | Island;
+  mergedParts?: string[];
+  onPickFile: (unitId: string, file: File, replace: boolean) => void;
+  guestOrDemo: boolean;
+  isDemo: boolean;
+}) {
+  const [over, setOver] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const handleFile = (f?: File | null) => {
+    if (guestOrDemo || !f) return;
+    onPickFile(unit.id, f, false);
+  };
+
   return (
     <div className="detail">
-      <p className="hint">{guestOrDemo ? 'Đăng nhập để check-in.' : `Kéo thả hoặc chọn ảnh bạn chụp tại ${unit.name}.`}</p>
       {mergedParts && mergedParts.length > 1 && <p className="hint">Check-in tại đây chỉ tính ở chế độ 34 tỉnh.</p>}
-      <button type="button" className="btn primary" onClick={() => { const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.onchange = (e) => { const f = (e.target as HTMLInputElement).files?.[0]; if (f) onPickFile(unit.id, f, false); }; inp.click(); }}>
-        <Icon name="camera" /> Tải ảnh check-in để mở khóa
-      </button>
+      <div
+        className={`drop${over ? ' over' : ''}${guestOrDemo ? ' off' : ''}`}
+        role="button"
+        tabIndex={guestOrDemo ? -1 : 0}
+        aria-disabled={guestOrDemo}
+        aria-label={guestOrDemo ? 'Không thể tải ảnh khi đang xem mẫu' : `Kéo thả hoặc chọn ảnh để mở khóa ${unit.name}`}
+        onClick={() => { if (!guestOrDemo) inputRef.current?.click(); }}
+        onKeyDown={(e) => {
+          if (guestOrDemo) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            inputRef.current?.click();
+          }
+        }}
+        onDragOver={(e) => {
+          if (guestOrDemo) return;
+          e.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={(e) => {
+          if (guestOrDemo) return;
+          e.preventDefault();
+          setOver(false);
+          handleFile(e.dataTransfer.files?.[0]);
+        }}
+      >
+        <input
+          ref={inputRef}
+          type="file"
+          accept="image/*"
+          className="sr"
+          tabIndex={-1}
+          disabled={guestOrDemo}
+          onChange={(e) => {
+            handleFile(e.target.files?.[0]);
+            e.target.value = '';
+          }}
+        />
+        <Icon name="upload" />
+        <strong>{guestOrDemo ? (isDemo ? 'Đang xem dữ liệu mẫu' : 'Chưa kết nối tài khoản') : `Tải ảnh tại ${unit.name}`}</strong>
+        <span>
+          {guestOrDemo
+            ? (isDemo ? 'Tắt chế độ “Dữ liệu mẫu” ở thanh trên để check-in thật.' : 'Chưa lưu được check-in lúc này.')
+            : 'Kéo thả ảnh vào đây hoặc nhấn để chọn (JPG, PNG, WebP, HEIC)'}
+        </span>
+      </div>
     </div>
   );
 }

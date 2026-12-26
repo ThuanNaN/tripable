@@ -5,7 +5,6 @@
 
 import React from 'react';
 import { Icon } from '../ui/icons';
-import type { ListItem } from './ListView';
 
 /** A single timeline row, pre-built by ControlPanel with the asset data URL already resolved for display. */
 export interface TimelineItem {
@@ -24,7 +23,17 @@ const fmtDate = (iso: string): string => {
   return d.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' });
 };
 
-export default function TimeView({ rows, onSelect }: { rows: TimelineItem[]; onSelect: (id: string) => void }) {
+export default function TimeView({
+  rows,
+  totalCount,
+  onShowMore,
+  onSelect,
+}: {
+  rows: TimelineItem[];
+  totalCount?: number;
+  onShowMore?: () => void;
+  onSelect: (id: string) => void;
+}) {
   if (!rows.length) {
     return (
       <div className="empty">
@@ -32,6 +41,7 @@ export default function TimeView({ rows, onSelect }: { rows: TimelineItem[]; onS
       </div>
     );
   }
+  const hasMore = totalCount != null && totalCount > rows.length;
   return (
     <div className="tl">
       {rows.map((it) => (
@@ -43,16 +53,22 @@ export default function TimeView({ rows, onSelect }: { rows: TimelineItem[]; onS
               <Icon name="image" />
             </span>
           )}
-          <span>
+          <span className="tl-body">
             <b>{it.name}</b>
             <span>
               {it.sub && `${it.sub}  ·  `}
               {fmtDate(it.date)}
               {it.rating ? `  ·  ${it.rating}/5 sao` : ''}
             </span>
+            {it.note && <span className="tl-note">{it.note}</span>}
           </span>
         </button>
       ))}
+      {hasMore && onShowMore && (
+        <button type="button" className="btn sm" style={{ alignSelf: 'center', marginTop: 8 }} onClick={onShowMore}>
+          Xem thêm ({totalCount! - rows.length} mục còn lại)
+        </button>
+      )}
     </div>
   );
 }
