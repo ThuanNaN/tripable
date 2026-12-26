@@ -296,6 +296,8 @@ export default function MapView({
 
   const focusedProvName = isDistrict && state.provFocus ? (state.provName[state.provFocus] ?? state.provFocus) : null;
   const selectedUnit = useMemo(() => (state.selected ? units.find((u) => u.id === state.selected) ?? null : null), [state.selected, units]);
+  const selectedDistProv =
+    isDistrict && state.dist && selectedUnit && 'p' in selectedUnit ? selectedUnit.p : null;
 
   return (
     <section className="mapcol" onKeyDown={onMapKeyDown}>
@@ -372,6 +374,9 @@ export default function MapView({
           />
           {isDistrict && state.dist && state.provFocus && state.dist.provs[state.provFocus] && (
             <path d={state.dist.provs[state.provFocus].path} className="pout foc" aria-hidden="true" />
+          )}
+          {isDistrict && state.dist && selectedDistProv && selectedDistProv !== state.provFocus && state.dist.provs[selectedDistProv] && (
+            <path d={state.dist.provs[selectedDistProv].path} className="pout" aria-hidden="true" />
           )}
           {selectedUnit && (
             <path d={selectedUnit.path} className="pout-sel" aria-hidden="true" />
