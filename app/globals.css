@@ -96,11 +96,14 @@ button{cursor:pointer}
 #map.grabbing{cursor:grabbing}
 .prov{fill:var(--land);stroke:var(--landline);stroke-width:.8px;vector-effect:non-scaling-stroke;stroke-linejoin:round;cursor:pointer;transition:fill .2s,opacity .2s}
 .prov:hover{stroke:var(--ink);stroke-width:1.4px}
+.prov:not(.done):hover{fill:color-mix(in srgb,var(--accent) 10%,var(--land))}
 .prov.done{fill:var(--rc);stroke:var(--panel)}
 .prov.done:hover{stroke:var(--ink)}
 .prov.sel{stroke:var(--accent);stroke-width:2.6px}
+.prov.sel:not(.done){fill:var(--accent-soft)}
 .prov:focus,.prov:focus-visible,.isl:focus,.isl:focus-visible{outline:none}
 .prov:focus-visible{stroke:var(--accent);stroke-width:2.6px}
+.pout-sel{fill:none;stroke:var(--accent);stroke-width:2.6px;vector-effect:non-scaling-stroke;stroke-linejoin:round;pointer-events:none}
 .prov.dim{opacity:.22}
 .prov.pulse{animation:pulse .9s ease-out 1}
 @keyframes pulse{0%{filter:brightness(1.9)}100%{filter:none}}

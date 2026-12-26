@@ -177,7 +177,7 @@ export default function MapView({
 
   const onPointerDown = useCallback(
     (e: React.PointerEvent<SVGSVGElement>) => {
-      svgRef.current?.setPointerCapture(e.pointerId);
+      suppressClickRef.current = false;
       pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (pointers.current.size === 1) {
         dragRef.current = { startClientX: e.clientX, startClientY: e.clientY, startVb: viewBox, moved: false };
@@ -186,6 +186,9 @@ export default function MapView({
         const [a, b] = [...pointers.current.values()];
         dragRef.current = null;
         pinchRef.current = { dist: Math.hypot(a.x - b.x, a.y - b.y), centerSvg: toSvg((a.x + b.x) / 2, (a.y + b.y) / 2) };
+        if (!svgRef.current?.hasPointerCapture?.(e.pointerId)) {
+          svgRef.current?.setPointerCapture?.(e.pointerId);
+        }
       }
     },
     [viewBox, toSvg],
@@ -207,7 +210,16 @@ export default function MapView({
       if (!drag) return;
       const dx = e.clientX - drag.startClientX;
       const dy = e.clientY - drag.startClientY;
-      if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+      if (Math.abs(dx) + Math.abs(dy) > 4) {
+        if (!drag.moved) {
+          drag.moved = true;
+          // Capture only once a drag actually starts so plain clicks still target the province <path>.
+          if (!svgRef.current?.hasPointerCapture?.(e.pointerId)) {
+            svgRef.current?.setPointerCapture?.(e.pointerId);
+          }
+        }
+      }
+      if (!drag.moved) return;
       const rect = svgRef.current!.getBoundingClientRect();
       const k = drag.startVb.w / rect.width;
       setViewBox(clampVb({ ...drag.startVb, x: drag.startVb.x - dx * k, y: drag.startVb.y - dy * k }));
@@ -217,22 +229,27 @@ export default function MapView({
 
   const endPointer = useCallback((e: React.PointerEvent<SVGSVGElement>) => {
     pointers.current.delete(e.pointerId);
+    if (svgRef.current?.hasPointerCapture?.(e.pointerId)) {
+      svgRef.current.releasePointerCapture(e.pointerId);
+    }
     if (pointers.current.size < 2) pinchRef.current = null;
     if (pointers.current.size === 0) {
-      // pointerup fires before the click event, so hand the "was a drag" flag to
-      // the click handler via a ref that survives clearing dragRef.
+      // pointerup fires before click; hand the "was a drag" flag to onClickCapture.
       if (dragRef.current?.moved) suppressClickRef.current = true;
       dragRef.current = null;
     }
     if (e.pointerType === 'touch') setTip(null);
   }, []);
 
+  const onClickCapture = useCallback((e: React.MouseEvent<SVGSVGElement>) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      e.stopPropagation();
+    }
+  }, []);
+
   const select = useCallback(
     (id: string) => {
-      if (suppressClickRef.current) {
-        suppressClickRef.current = false;
-        return; // a drag, not a tap
-      }
       dispatch({ type: 'SELECT', id });
     },
     [dispatch],
@@ -278,6 +295,7 @@ export default function MapView({
   );
 
   const focusedProvName = isDistrict && state.provFocus ? (state.provName[state.provFocus] ?? state.provFocus) : null;
+  const selectedUnit = useMemo(() => (state.selected ? units.find((u) => u.id === state.selected) ?? null : null), [state.selected, units]);
 
   return (
     <section className="mapcol" onKeyDown={onMapKeyDown}>
@@ -332,6 +350,7 @@ export default function MapView({
           preserveAspectRatio="xMidYMid meet"
           className="map-svg"
           onWheel={wheelHandler}
+          onClickCapture={onClickCapture}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={endPointer}
@@ -353,6 +372,9 @@ export default function MapView({
           />
           {isDistrict && state.dist && state.provFocus && state.dist.provs[state.provFocus] && (
             <path d={state.dist.provs[state.provFocus].path} className="pout foc" aria-hidden="true" />
+          )}
+          {selectedUnit && (
+            <path d={selectedUnit.path} className="pout-sel" aria-hidden="true" />
           )}
         </svg>
         <MapControls zoomAt={zoomAt} center={{ x: viewBox.x + viewBox.w / 2, y: viewBox.y + viewBox.h / 2 }} onFit={fit} />
